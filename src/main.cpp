@@ -223,6 +223,9 @@ int main(int argc, char** argv)
     int initialProj = -1;
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--proj") == 0) initialProj = std::atoi(argv[i + 1]);
+    // "--lightcut <x>": contribuicao minima de uma luz para traçar o raio de sombra (0 = sem corte)
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::strcmp(argv[i], "--lightcut") == 0) g_lightContributionCutoff = (float)std::atof(argv[i + 1]);
     // "--maxtex <n>": lado maximo das texturas em pixels (0 = tamanho original do arquivo)
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--maxtex") == 0) Mesh::maxTextureSize = std::atoi(argv[i + 1]);

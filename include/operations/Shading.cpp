@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 
+float g_lightContributionCutoff = 0.5f / 255.0f; // menos de meio nivel de cor (de 255) por luz
+
 glm::vec3 shade(
     const glm::vec3& Pi,
     const glm::vec3& n,
@@ -43,15 +45,17 @@ glm::vec3 shade(
         if (!light->illuminate(Pi, l, dist, attenuation))
             continue;
 
-        // Calcula a contribuicao ANTES do raio de sombra: se ela e exatamente zero
-        // (ex.: face de costas para a luz e sem brilho especular), o raio de sombra e inutil.
+        // Calcula a contribuicao ANTES do raio de sombra: se ela e zero ou desprezivel
+        // (ex.: face de costas para a luz, ou luz fraca e distante), o raio de sombra nao compensa.
         glm::vec3 r = glm::normalize(2.0f * glm::dot(n, l) * n - l);
 
         glm::vec3 I_diff = compMul(light->intensity, Kd_atual) * glm::max(0.0f, glm::dot(l, n));
         glm::vec3 I_spec = compMul(light->intensity, mat.Ks) * std::pow(glm::max(0.0f, glm::dot(v, r)), mat.shininess);
 
         glm::vec3 contribution = attenuation * (I_diff + I_spec);
-        if (contribution == glm::vec3(0.0f))
+        // (contribuicoes nunca sao negativas; com cutoff 0 isso equivale a "== 0")
+        float strongest = glm::max(contribution.r, glm::max(contribution.g, contribution.b));
+        if (strongest <= g_lightContributionCutoff)
             continue;
 
         glm::vec3 shadow_origin = Pi + 1e-4f * n;

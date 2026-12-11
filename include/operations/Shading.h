@@ -18,6 +18,11 @@ struct Material {
     float shininess;
 };
 
+// Contribuicao minima de uma luz (no canal mais forte, escala 0..1) para valer a pena tracar o
+// raio de sombra. Abaixo disso a luz e descartada naquele ponto: o erro por luz fica abaixo
+// desse valor. 0 = so descarta contribuicao exatamente zero (sem perda nenhuma).
+extern float g_lightContributionCutoff;
+
 glm::vec3 shade(
     const glm::vec3& Pi,
     const glm::vec3& n,
