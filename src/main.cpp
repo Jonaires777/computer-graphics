@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include "operations/CpuFeatures.h"
+#include "model/PlayerCollision.h"
 
 using namespace Operations;
 
@@ -55,7 +56,14 @@ using namespace Operations;
 #define AA_SAMPLES 8
 
 // Velocidade da camera em unidades (metros) por SEGUNDO, independente do FPS
-#define MOVE_SPEED 3.0f
+#define MOVE_SPEED 3.0f   // camera flutuante
+#define WALK_SPEED 2.0f   // modo pessoa (andando)
+// Area interna da sala (paredes em x = 0 e 6, z = 0 e 14): ao voltar para o modo pessoa,
+// se a camera flutuante estiver fora dela, o jogador volta para o ultimo ponto onde andou
+#define ROOM_MIN_X 0.0f
+#define ROOM_MAX_X 6.0f
+#define ROOM_MIN_Z 0.0f
+#define ROOM_MAX_Z 14.0f
 // Limite do deltaTime: um quadro travado (ex.: arrastando a janela) nao "teleporta" a camera
 #define MAX_DELTA_TIME 0.1
 
@@ -69,6 +77,9 @@ bool moveRight = false;
 double lastX = 250, lastY = 250;
 bool firstMouse = true;
 bool mouseMoved = false; // houve evento de mouse desde o ultimo quadro
+// Modo pessoa (andando no chao, com colisao) ou camera flutuante; a tecla V alterna
+bool walkMode = true;
+bool toggleWalkRequested = false;
 
 
 extern "C"
@@ -78,14 +89,17 @@ extern "C"
 }
 
 
-// VSync ligado (glfwSwapInterval(1)) ou desligado; a tecla V alterna
+// VSync ligado (glfwSwapInterval(1)) ou desligado; a tecla F1 alterna
 static bool vsyncOn = true;
 
 static void key_callback(GLFWwindow* window, int key, int scancode, int action, int mods)
 {
-    if (action == GLFW_PRESS && key == GLFW_KEY_V) {
+    if (action == GLFW_PRESS && key == GLFW_KEY_F1) {
         vsyncOn = !vsyncOn;
         glfwSwapInterval(vsyncOn ? 1 : 0);
+    }
+    if (action == GLFW_PRESS && key == GLFW_KEY_V) {
+        toggleWalkRequested = true; // tratado no laco principal (precisa da cena para a colisao)
     }
 
     Camera* camera = (Camera*)glfwGetWindowUserPointer(window);
@@ -1684,6 +1698,30 @@ int main(int argc, char** argv)
     SceneBVH scene;
     scene.build(allObjects);
 
+    // "--walktest": testa a colisao do modo pessoa andando em linha reta em varias direcoes
+    // a partir da posicao inicial, imprime onde o jogador parou e sai.
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--walktest") != 0) continue;
+        const glm::vec3 start(camera.position.position);
+        const glm::vec2 dirs[] = { {0, -1}, {0, 1}, {1, 0}, {-1, 0}, {-0.7071f, -0.7071f}, {0.7071f, 0.7071f}, {0.7071f, -0.7071f}, {-0.7071f, 0.7071f} };
+        for (const glm::vec2& d : dirs) {
+            glm::vec3 p = start;
+            int calls = 0;
+            auto t0 = std::chrono::high_resolution_clock::now();
+            for (int f = 0; f < 1200; ++f, ++calls)               // 10 s a 120 quadros/s
+                p = moveWithCollision(scene, p, d * (WALK_SPEED / 120.0f));
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::high_resolution_clock::now() - t0).count() / calls;
+            printf("WALK dir (%5.2f,%5.2f): parou em (%.3f, %.3f, %.3f) | %.1f us por quadro\n", d.x, d.y, p.x, p.y, p.z, us);
+        }
+        // pelo vao da porta da divisoria (x de 2.0 a 3.0, z = 5), partindo de frente para o vao
+        {
+            glm::vec3 p(2.55f, PLAYER_EYE_HEIGHT, 7.0f);
+            for (int f = 0; f < 1200; ++f) p = moveWithCollision(scene, p, glm::vec2(0.0f, -WALK_SPEED / 120.0f));
+            printf("WALK pelo vao da porta, de (2.55, 7.00) para -z: parou em (%.3f, %.3f, %.3f)\n", p.x, p.y, p.z);
+        }
+        return 0;
+    }
+
     // Threads de render criadas uma vez (a thread principal tambem trabalha, dai o "- 1")
     ThreadPool renderPool(std::max(1, (int)std::thread::hardware_concurrency()) - 1);
 
@@ -1723,6 +1761,7 @@ int main(int argc, char** argv)
     double statRenderMsMax = 0.0;
 
     double prevFrameTime = glfwGetTime();
+    glm::vec3 lastWalkPos(camera.position.position); // ultimo ponto onde o jogador andou (modo pessoa)
     double lastInteractionTime = -1e9; // ultimo instante com teclado/mouse movendo a camera
     bool lastRenderLowRes = false;     // a imagem na tela esta em baixa resolucao?
     int progressivePass = -1;          // proxima passada do refinamento progressivo (-1 = nenhum em andamento)
@@ -1765,13 +1804,49 @@ int main(int argc, char** argv)
         float deltaTime = (float)std::min(frameNow - prevFrameTime, MAX_DELTA_TIME);
         prevFrameTime = frameNow;
 
-        float speed = MOVE_SPEED * deltaTime; // distancia a andar neste quadro
-        if (moveForward)  camera.moveForward(speed);
-        if (moveBackward) camera.moveForward(-speed);
-        if (moveLeft)     camera.moveRight(-speed);
-        if (moveRight)    camera.moveRight(speed);
+        // Tecla V: alterna entre modo pessoa e camera flutuante
+        if (toggleWalkRequested) {
+            toggleWalkRequested = false;
+            walkMode = !walkMode;
+            if (walkMode) {
+                glm::vec3 p(camera.position.position);
+                const bool insideRoom = p.x > ROOM_MIN_X && p.x < ROOM_MAX_X && p.z > ROOM_MIN_Z && p.z < ROOM_MAX_Z;
+                if (insideRoom) {
+                    p.y = PLAYER_EYE_HEIGHT;            // desce ate o chao onde esta
+                    p = resolvePenetration(scene, p);   // e sai de dentro de algum movel, se for o caso
+                }
+                else {
+                    p = lastWalkPos;                    // fora da sala: volta para onde estava andando
+                }
+                camera.position = Point(p.x, p.y, p.z, 1.0f);
+                lastWalkPos = p;
+            }
+            cameraDirty = true;
+            mouseMoved = true; // conta como interacao (resolucao baixa por um instante, como ao mover)
+        }
 
         bool moving = moveForward || moveBackward || moveLeft || moveRight;
+        if (walkMode) {
+            // anda no plano do chao: olhar para cima/baixo nao muda a altura
+            glm::vec2 fwd(camera.forward.x, camera.forward.z);
+            glm::vec2 side(camera.right.x, camera.right.z);
+            if (glm::length(fwd) > 1e-4f) fwd = glm::normalize(fwd);
+            if (glm::length(side) > 1e-4f) side = glm::normalize(side);
+            glm::vec2 wish = fwd * float(int(moveForward) - int(moveBackward)) + side * float(int(moveRight) - int(moveLeft));
+            if (glm::length(wish) > 0.0f) {
+                wish = glm::normalize(wish) * (WALK_SPEED * deltaTime); // diagonal nao anda mais rapido
+                const glm::vec3 p = moveWithCollision(scene, glm::vec3(camera.position.position), wish);
+                camera.position = Point(p.x, p.y, p.z, 1.0f);
+                lastWalkPos = p;
+            }
+        }
+        else {
+            float speed = MOVE_SPEED * deltaTime; // distancia a andar neste quadro
+            if (moveForward)  camera.moveForward(speed);
+            if (moveBackward) camera.moveForward(-speed);
+            if (moveLeft)     camera.moveRight(-speed);
+            if (moveRight)    camera.moveRight(speed);
+        }
         cameraDirty |= moving;
 
         double now = glfwGetTime();
@@ -2004,13 +2079,13 @@ int main(int argc, char** argv)
             char title[256];
             if (statRenders > 0) {
                 snprintf(title, sizeof(title),
-                    "tela %.0f FPS | render %.0f/s, media %.2f ms, max %.2f ms (~%.0f FPS possiveis) | %dx%d | VSync %s (V)",
-                    nbFrames / elapsed, statRenders / elapsed, statRenderMsSum / statRenders, statRenderMsMax,
+                    "%s (V) | tela %.0f FPS | render %.0f/s, media %.2f ms, max %.2f ms (~%.0f FPS possiveis) | %dx%d | VSync %s (F1)",
+                    walkMode ? "pessoa" : "voo", nbFrames / elapsed, statRenders / elapsed, statRenderMsSum / statRenders, statRenderMsMax,
                     1000.0 * statRenders / statRenderMsSum, lastRenderW, lastRenderH, vsyncOn ? "on" : "off");
             }
             else {
-                snprintf(title, sizeof(title), "tela %.0f FPS | render parado (nada mudou) | %dx%d | VSync %s (V)",
-                    nbFrames / elapsed, lastRenderW, lastRenderH, vsyncOn ? "on" : "off");
+                snprintf(title, sizeof(title), "%s (V) | tela %.0f FPS | render parado (nada mudou) | %dx%d | VSync %s (F1)",
+                    walkMode ? "pessoa" : "voo", nbFrames / elapsed, lastRenderW, lastRenderH, vsyncOn ? "on" : "off");
             }
             glfwSetWindowTitle(window, title);
 
