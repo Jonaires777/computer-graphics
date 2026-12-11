@@ -8,6 +8,72 @@
 
 #include <algorithm>
 #include <limits>
+#include <unordered_map>
+#include <cstdint>
+#include <cmath>
+
+int Mesh::maxTextureSize = 1024;
+
+namespace {
+
+// Reduz 'src' (w x h, RGB8) para caber em maxSize mantendo a proporcao.
+// Cada pixel de destino e a media dos pixels de origem que ele cobre (filtro de caixa).
+Texture downscale(const unsigned char* src, int w, int h, int maxSize) {
+    const float scale = static_cast<float>(maxSize) / static_cast<float>(std::max(w, h));
+    Texture out;
+    out.width = std::max(1, static_cast<int>(std::lround(w * scale)));
+    out.height = std::max(1, static_cast<int>(std::lround(h * scale)));
+    out.data.resize(size_t(out.width) * out.height * 3);
+
+    for (int y = 0; y < out.height; ++y) {
+        const int y0 = static_cast<int>(int64_t(y) * h / out.height);
+        const int y1 = std::max(y0 + 1, static_cast<int>(int64_t(y + 1) * h / out.height));
+        for (int x = 0; x < out.width; ++x) {
+            const int x0 = static_cast<int>(int64_t(x) * w / out.width);
+            const int x1 = std::max(x0 + 1, static_cast<int>(int64_t(x + 1) * w / out.width));
+            uint64_t sum[3] = { 0, 0, 0 };
+            for (int sy = y0; sy < y1; ++sy) {
+                const unsigned char* row = src + (size_t(sy) * w + x0) * 3;
+                for (int sx = x0; sx < x1; ++sx, row += 3) {
+                    sum[0] += row[0]; sum[1] += row[1]; sum[2] += row[2];
+                }
+            }
+            const uint64_t n = uint64_t(y1 - y0) * (x1 - x0);
+            unsigned char* dst = &out.data[(size_t(y) * out.width + x) * 3];
+            for (int k = 0; k < 3; ++k) dst[k] = static_cast<unsigned char>((sum[k] + n / 2) / n);
+        }
+    }
+    return out;
+}
+
+// Carrega cada arquivo uma vez so; chamadas seguintes com o mesmo caminho reaproveitam.
+// (Chamado apenas pela thread principal, fora do render.)
+std::shared_ptr<const Texture> loadTextureCached(const std::string& path) {
+    static std::unordered_map<std::string, std::shared_ptr<const Texture>> cache;
+    auto it = cache.find(path);
+    if (it != cache.end()) return it->second;
+
+    stbi_set_flip_vertically_on_load(true);
+    int w = 0, h = 0, channels = 0;
+    unsigned char* pixels = stbi_load(path.c_str(), &w, &h, &channels, 3);
+    if (!pixels) return nullptr;
+
+    auto tex = std::make_shared<Texture>();
+    if (Mesh::maxTextureSize > 0 && std::max(w, h) > Mesh::maxTextureSize) {
+        *tex = downscale(pixels, w, h, Mesh::maxTextureSize);
+    }
+    else {
+        tex->width = w;
+        tex->height = h;
+        tex->data.assign(pixels, pixels + size_t(w) * h * 3);
+    }
+    stbi_image_free(pixels);
+
+    cache[path] = tex;
+    return tex;
+}
+
+} // namespace
 
 Mesh::Mesh(const std::vector<Triangle>& tris) : triangles(tris) {
     for (const auto& tri : triangles) {
@@ -181,7 +247,10 @@ void Mesh::updateAABB() {
 }
 
 glm::vec3 Mesh::getDiffuseColor(const HitRecord& hit) const {
-    if (hasTexture && textureData) {
+    if (hasTexture && texture) {
+        const int texWidth = texture->width;
+        const int texHeight = texture->height;
+        const unsigned char* textureData = texture->data.data();
         const Triangle* tri = hit.hitTriangle;
         float w = 1.0f - hit.u - hit.v;
         glm::vec2 uv = w * tri->uv0 + hit.u * tri->uv1 + hit.v * tri->uv2;
@@ -205,14 +274,9 @@ glm::vec3 Mesh::getDiffuseColor(const HitRecord& hit) const {
 }
 
 void Mesh::loadTexture(const std::string& path) {
-    if (textureData) {
-        stbi_image_free(textureData);
-    }
+    texture = loadTextureCached(path);
 
-    stbi_set_flip_vertically_on_load(true);
-    textureData = stbi_load(path.c_str(), &texWidth, &texHeight, &texChannels, 3);
-
-    if (textureData) {
+    if (texture) {
         hasTexture = true;
     }
     else {

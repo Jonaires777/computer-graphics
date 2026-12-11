@@ -3,6 +3,8 @@
 #include "model/Objects/Triangle.h"
 #include <vector>
 #include <limits>
+#include <memory>
+#include <string>
 #include "model/AABB.h"
 #include "model/BVH.h"
 #include <iostream>
@@ -13,15 +15,26 @@ struct HitRecord {
     float u, v;
 };
 
+// Textura RGB8 em memoria (linha a linha, origem embaixo a esquerda como o stbi com flip).
+struct Texture {
+    int width = 0;
+    int height = 0;
+    std::vector<unsigned char> data;
+};
+
 class Mesh : public Object {
 public:
     std::vector<Triangle> triangles;
     AABB boundingBox;
     std::vector<BVHNode> bvh; // BVH sobre os triangulos (em espaco local); bvh[0] e a raiz
 
-    unsigned char* textureData = nullptr;
-    int texWidth = 0, texHeight = 0, texChannels = 0;
+    // Compartilhada entre malhas que usam o mesmo arquivo (cache por caminho em loadTexture).
+    std::shared_ptr<const Texture> texture;
     bool hasTexture = false;
+
+    // Lado maximo (em pixels) das texturas carregadas; maiores sao reduzidas com media de area
+    // ao carregar. 0 = sem limite. Precisa ser definido antes do primeiro loadTexture.
+    static int maxTextureSize;
 
     Mesh(const std::vector<Triangle>& tris);
 

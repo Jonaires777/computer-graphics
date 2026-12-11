@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
 #include <algorithm>
 
 using namespace Operations;
@@ -218,6 +219,13 @@ int main(int argc, char** argv)
     const char* dumpDir = nullptr;
     // "--lowres": no modo bench, mede a resolucao reduzida (a usada em movimento)
     bool benchLowRes = false;
+    // "--proj <0|1|2>": projecao inicial (0 perspectiva, 1 ortografica, 2 obliqua), util no bench
+    int initialProj = -1;
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::strcmp(argv[i], "--proj") == 0) initialProj = std::atoi(argv[i + 1]);
+    // "--maxtex <n>": lado maximo das texturas em pixels (0 = tamanho original do arquivo)
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::strcmp(argv[i], "--maxtex") == 0) Mesh::maxTextureSize = std::atoi(argv[i + 1]);
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--lowres") == 0) benchLowRes = true;
     for (int i = 1; i + 1 < argc; ++i)
@@ -300,6 +308,7 @@ int main(int argc, char** argv)
     );
 
     glfwSetWindowUserPointer(window, &camera);
+    if (initialProj >= 0 && initialProj <= 2) camera.currentProj = static_cast<ProjectionType>(initialProj);
 
     // SCENE DEFINITION 
     std::vector<std::unique_ptr<Object>> objects;
