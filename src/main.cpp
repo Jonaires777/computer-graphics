@@ -70,8 +70,16 @@ extern "C"
 }
 
 
+// VSync ligado (glfwSwapInterval(1)) ou desligado; a tecla V alterna
+static bool vsyncOn = true;
+
 static void key_callback(GLFWwindow* window, int key, int scancode, int action, int mods)
 {
+    if (action == GLFW_PRESS && key == GLFW_KEY_V) {
+        vsyncOn = !vsyncOn;
+        glfwSwapInterval(vsyncOn ? 1 : 0);
+    }
+
     Camera* camera = (Camera*)glfwGetWindowUserPointer(window);
 
     if (action == GLFW_PRESS || action == GLFW_REPEAT)
@@ -1691,6 +1699,10 @@ int main(int argc, char** argv)
 
     double lastTime = glfwGetTime();
     int nbFrames = 0;
+    // estatisticas dos renders desde a ultima atualizacao do titulo
+    int statRenders = 0;
+    double statRenderMsSum = 0.0;
+    double statRenderMsMax = 0.0;
 
     double prevFrameTime = glfwGetTime();
     double lastInteractionTime = -1e9; // ultimo instante com teclado/mouse movendo a camera
@@ -1809,8 +1821,14 @@ int main(int argc, char** argv)
             lastRenderW = nCol;
             lastRenderH = nLin;
 
+            // tempo do render + envio da imagem para a GPU (sem a espera do VSync)
+            const double renderMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - renderStart).count();
+            statRenders++;
+            statRenderMsSum += renderMs;
+            statRenderMsMax = std::max(statRenderMsMax, renderMs);
+
             if (benchMode) {
-                double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - renderStart).count();
+                double ms = renderMs;
                 benchTotalMs += ms;
                 benchMinMs = std::min(benchMinMs, ms);
                 benchMaxMs = std::max(benchMaxMs, ms);
@@ -1845,16 +1863,30 @@ int main(int argc, char** argv)
         double currentTime = glfwGetTime();
         nbFrames++;
 
-        if (currentTime - lastTime >= 1.0) {
-            double msPerFrame = 1000.0 / double(nbFrames);
-
+        // Titulo atualizado a cada 0.5 s:
+        //   tela   = quadros exibidos por segundo (limitado pelo monitor com VSync ligado)
+        //   render = imagens recalculadas por segundo (0 parado: so renderiza quando algo muda)
+        //   media/max = tempo do render + upload, sem a espera do VSync
+        const double elapsed = currentTime - lastTime;
+        if (elapsed >= 0.5) {
             char title[256];
-            sprintf(title, "FPS: %d  (%.2f ms/frame)  %dx%d", nbFrames, msPerFrame, lastRenderW, lastRenderH);
-
+            if (statRenders > 0) {
+                snprintf(title, sizeof(title),
+                    "tela %.0f FPS | render %.0f/s, media %.2f ms, max %.2f ms (~%.0f FPS possiveis) | %dx%d | VSync %s (V)",
+                    nbFrames / elapsed, statRenders / elapsed, statRenderMsSum / statRenders, statRenderMsMax,
+                    1000.0 * statRenders / statRenderMsSum, lastRenderW, lastRenderH, vsyncOn ? "on" : "off");
+            }
+            else {
+                snprintf(title, sizeof(title), "tela %.0f FPS | render parado (nada mudou) | %dx%d | VSync %s (V)",
+                    nbFrames / elapsed, lastRenderW, lastRenderH, vsyncOn ? "on" : "off");
+            }
             glfwSetWindowTitle(window, title);
 
             nbFrames = 0;
-            lastTime += 1.0;
+            statRenders = 0;
+            statRenderMsSum = 0.0;
+            statRenderMsMax = 0.0;
+            lastTime = currentTime;
         }
     }
 
