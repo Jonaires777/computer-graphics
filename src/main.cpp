@@ -49,6 +49,10 @@ using namespace Operations;
 // calculada em PROGRESSIVE_PASSES quadros, 1/N dos blocos por quadro, para nenhum quadro passar
 // do tempo do monitor. A tela mostra a imagem anterior ate a nova ficar completa. 1 = desligado.
 #define PROGRESSIVE_PASSES 3
+// Anti-aliasing quando parado: depois da imagem nitida, renderiza mais (AA_SAMPLES - 1) versoes com o
+// raio deslocado dentro do pixel e mostra a media. Cada versao usa as mesmas passadas progressivas.
+// 1 = desligado.
+#define AA_SAMPLES 8
 
 // Velocidade da camera em unidades (metros) por SEGUNDO, independente do FPS
 #define MOVE_SPEED 3.0f
@@ -226,14 +230,17 @@ void renderTiles(
     const SceneBVH& scene,
     const std::vector<Light*>& lights,
     const glm::vec3& I_A,
-    unsigned char* pixels                           // RGB8, nCol * nLin * 3
+    unsigned char* pixels,                          // RGB8, nCol * nLin * 3
+    float jitterX = 0.0f, float jitterY = 0.0f      // deslocamento do raio dentro do pixel (-0.5..0.5, em pixels)
 ) {
     float Dx = wJanela / nCol;
     float Dy = hJanela / nLin;
+    const bool jitter = jitterX != 0.0f || jitterY != 0.0f;
 
     auto makeRay = [&](int l, int c) {
         float y = hJanela / 2.0f - Dy / 2.0f - l * Dy;
         float x = -wJanela / 2 + Dx / 2.0f + c * Dx;
+        if (jitter) { x += jitterX * Dx; y -= jitterY * Dy; }
         float px = x / (wJanela / 2.0f);
         float py = y / (hJanela / 2.0f);
         return camera.generateRay(px, py);
@@ -1656,6 +1663,9 @@ int main(int argc, char** argv)
     glm::vec3 I_A(0.2f, 0.2f, 0.2f);
 
     static std::vector<unsigned char> pixelBuffer(MAX_WIDHT * MAX_HEIGHT * 3);
+    // anti-aliasing: soma das amostras de cada pixel e a media que vai para a tela
+    static std::vector<unsigned short> aaAccum(MAX_WIDHT * MAX_HEIGHT * 3);
+    static std::vector<unsigned char> aaImage(MAX_WIDHT * MAX_HEIGHT * 3);
 
     // Cache de todos os objetos: a cena e estatica, entao AABB/tipo sao calculados uma vez so
     // (antes era refeito todo quadro, com 2 dynamic_cast por objeto).
@@ -1723,6 +1733,27 @@ int main(int argc, char** argv)
     const bool useProgressive = PROGRESSIVE_PASSES > 1 && (!benchMode || benchProgressive);
     double benchPassMax = 0.0, benchPassSum = 0.0;
     int benchPasses = 0;
+
+    // "--aa": o benchmark (progressivo) tambem faz o anti-aliasing antes de girar a camera
+    bool benchAA = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--aa") == 0) benchAA = true;
+    const bool useAA = AA_SAMPLES > 1 && useProgressive && (!benchMode || benchAA);
+    int aaSample = 0; // amostra sendo montada pelas passadas (0 = a imagem normal, sem deslocamento)
+    double benchAvgMax = 0.0;
+
+    // Deslocamentos dentro do pixel: amostra 0 no centro, as outras pela sequencia de Halton (2, 3),
+    // que espalha os pontos de forma uniforme
+    auto halton = [](int index, int base) {
+        float f = 1.0f, r = 0.0f;
+        for (int i = index; i > 0; i /= base) { f /= base; r += f * (i % base); }
+        return r;
+    };
+    float aaJitter[AA_SAMPLES][2] = {};
+    for (int s = 1; s < AA_SAMPLES; ++s) {
+        aaJitter[s][0] = halton(s, 2) - 0.5f;
+        aaJitter[s][1] = halton(s, 3) - 0.5f;
+    }
     int lastRenderW = MAX_WIDHT, lastRenderH = MAX_HEIGHT;
 
     while (!glfwWindowShouldClose(window))
@@ -1811,6 +1842,7 @@ int main(int argc, char** argv)
             cameraDirty = false;
             if (useProgressive && !wantLowRes) {
                 progressivePass = 0; // (re)comeca a montar a imagem em resolucao cheia
+                aaSample = 0;
             }
             else {
                 progressivePass = -1; // voltou a se mexer: cancela o refinamento
@@ -1845,13 +1877,47 @@ int main(int argc, char** argv)
                 tiles.swap(passTiles);
             }
 
+            const float jx = doPass ? aaJitter[aaSample][0] : 0.0f;
+            const float jy = doPass ? aaJitter[aaSample][1] : 0.0f;
             renderPool.parallelFor((int)tiles.size(), [&](int index) {
-                renderTiles(tiles[index], nCol, nLin, wJanela, hJanela, camera, scene, lights, I_A, pixelBuffer.data());
+                renderTiles(tiles[index], nCol, nLin, wJanela, hJanela, camera, scene, lights, I_A, pixelBuffer.data(), jx, jy);
             });
 
             // passada intermediaria: a imagem ainda esta incompleta, a tela continua com a anterior
             const bool imageDone = !doPass || progressivePass == PROGRESSIVE_PASSES - 1;
             progressivePass = (doPass && !imageDone) ? progressivePass + 1 : -1;
+
+            // Imagem (amostra) completa: acumula e calcula a media para a tela
+            const unsigned char* shownImage = pixelBuffer.data();
+            bool finalImage = true; // false: ainda vem mais amostras de anti-aliasing
+            if (imageDone && doPass && useAA) {
+                const int count = aaSample + 1;
+                const size_t n = size_t(nCol) * nLin * 3;
+                auto t0 = std::chrono::high_resolution_clock::now();
+                if (aaSample == 0) {
+                    for (size_t i = 0; i < n; ++i) aaAccum[i] = pixelBuffer[i];
+                }
+                else {
+                    // soma e media em blocos de linhas, nas threads do pool
+                    const int chunks = 25;
+                    const size_t chunk = (n + chunks - 1) / chunks;
+                    renderPool.parallelFor(chunks, [&](int k) {
+                        const size_t b = k * chunk, e = std::min(n, b + chunk);
+                        for (size_t i = b; i < e; ++i) {
+                            const unsigned sum = aaAccum[i] + pixelBuffer[i];
+                            aaAccum[i] = (unsigned short)sum;
+                            aaImage[i] = (unsigned char)((sum + count / 2) / count); // media arredondada
+                        }
+                    });
+                    shownImage = aaImage.data();
+                }
+                if (benchMode) benchAvgMax = std::max(benchAvgMax, std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count());
+                if (count < AA_SAMPLES) {
+                    aaSample = count;     // proxima amostra, a partir do proximo quadro
+                    progressivePass = 0;
+                    finalImage = false;
+                }
+            }
 
             if (!imageDone) {
                 const double passMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - renderStart).count();
@@ -1865,12 +1931,12 @@ int main(int argc, char** argv)
             glBindTexture(GL_TEXTURE_2D, tex);
             if (nCol != texW || nLin != texH) {
                 // mudou a resolucao: realoca a textura no novo tamanho (o quad continua cobrindo a tela toda)
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, nCol, nLin, 0, GL_RGB, GL_UNSIGNED_BYTE, pixelBuffer.data());
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, nCol, nLin, 0, GL_RGB, GL_UNSIGNED_BYTE, shownImage);
                 texW = nCol;
                 texH = nLin;
             }
             else {
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, nCol, nLin, GL_RGB, GL_UNSIGNED_BYTE, pixelBuffer.data());
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, nCol, nLin, GL_RGB, GL_UNSIGNED_BYTE, shownImage);
             }
             lastRenderLowRes = divisor != 1;
             lastRenderW = nCol;
@@ -1884,7 +1950,7 @@ int main(int argc, char** argv)
             statRenderMsMax = std::max(statRenderMsMax, renderMs);
             if (benchMode && doPass) { benchPassSum += renderMs; benchPassMax = std::max(benchPassMax, renderMs); benchPasses++; }
 
-            if (benchMode) {
+            if (benchMode && finalImage) {
                 double ms = renderMs;
                 benchTotalMs += ms;
                 benchMinMs = std::min(benchMinMs, ms);
@@ -1894,14 +1960,16 @@ int main(int argc, char** argv)
                     snprintf(path, sizeof(path), "%s/frame_%02d.ppm", dumpDir, benchCount);
                     if (FILE* f = fopen(path, "wb")) {
                         fprintf(f, "P6\n%d %d\n255\n", nCol, nLin);
-                        fwrite(pixelBuffer.data(), 1, size_t(nCol) * nLin * 3, f);
+                        fwrite(shownImage, 1, size_t(nCol) * nLin * 3, f);
                         fclose(f);
                     }
                 }
                 if (++benchCount == BENCH_FRAMES) {
                     if (benchPasses > 0) {
-                        printf("BENCH PROGRESSIVO %dx%d | %d imagens em %d passadas | passada media %.2f ms | max %.2f ms\n",
-                            nCol, nLin, BENCH_FRAMES, benchPasses, benchPassSum / benchPasses, benchPassMax);
+                        printf("BENCH PROGRESSIVO%s %dx%d | %d imagens em %d passadas | passada media %.2f ms | max %.2f ms",
+                            useAA ? " + AA" : "", nCol, nLin, BENCH_FRAMES, benchPasses, benchPassSum / benchPasses, benchPassMax);
+                        if (useAA) printf(" | media das amostras max %.2f ms", benchAvgMax);
+                        printf("\n");
                     }
                     else {
                         printf("BENCH %dx%d | %d quadros | media %.2f ms | min %.2f ms | max %.2f ms | ~%.1f FPS de render\n",
