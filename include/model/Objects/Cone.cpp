@@ -67,14 +67,16 @@ Cone::Cone(const Point& baseCenter, const Point& vertex, float baseRadius, bool 
 
 bool Cone::intersect(const Ray& ray, float& t_out) const
 {
+	if (isIdentity) return intersectLocal(ray, t_out);
 	Ray localRay = transformRay(ray, invModel);
 	return intersectLocal(localRay, t_out);
 }
 
 bool Cone::intersectLocal(const Ray& ray, float& t_out) const {
-	glm::vec3 dc = glm::normalize(glm::vec3(direction));
+	// direction e ray.direction ja sao normalizados nos construtores
+	glm::vec3 dc = glm::vec3(direction);
 	glm::vec3 ro = glm::vec3(ray.origin.position);
-	glm::vec3 rd = glm::normalize(glm::vec3(ray.direction));
+	glm::vec3 rd = glm::vec3(ray.direction);
 
 	// Define ápice do cone
 	glm::vec3 apex = glm::vec3(baseCenter.position) + dc * height;
@@ -117,7 +119,6 @@ bool Cone::intersectLocal(const Ray& ray, float& t_out) const {
 	}
 
 	float t_base = std::numeric_limits<float>::infinity();
-	lastHitPart = 0;
 
 	if (hasBase)
 	{
@@ -139,7 +140,6 @@ bool Cone::intersectLocal(const Ray& ray, float& t_out) const {
 		if (t_base < t_cone)
 		{
 			t_cone = t_base;
-			lastHitPart = 1;
 		}
 	}
 
@@ -184,7 +184,6 @@ glm::vec3 Cone::getNormal(const glm::vec3& Pi, const glm::vec3& viewDir) const
 	}
 
 	// Transforma a normal para o espaço do mundo corretamente
-	glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(model)));
 	glm::vec3 normalWorld = glm::normalize(normalMatrix * normalLocal);
 
 	return normalWorld;

@@ -1,4 +1,5 @@
 #pragma once
+#include <cfloat>
 #include <glm/glm.hpp>
 #include "model/Ray.h"
 
@@ -8,9 +9,9 @@ struct AABB {
 
     // Verifica se um raio atinge a caixa
     bool intersect(const Ray& ray, float& t_near, float& t_far) const {
-        glm::vec3 invDir = 1.0f / glm::vec3(ray.direction);
-        glm::vec3 t0 = (min - glm::vec3(ray.origin.position)) * invDir;
-        glm::vec3 t1 = (max - glm::vec3(ray.origin.position)) * invDir;
+        const glm::vec3 origin = glm::vec3(ray.origin.position);
+        glm::vec3 t0 = (min - origin) * ray.invDir;
+        glm::vec3 t1 = (max - origin) * ray.invDir;
 
         glm::vec3 tmin = glm::min(t0, t1);
         glm::vec3 tmax = glm::max(t0, t1);

@@ -32,11 +32,10 @@ struct SpotLight : public Light {
         glm::vec3 L = glm::vec3(position.position) - Pi;
         dist = glm::length(L);
 
-        dirToLight = glm::normalize(L);
+        dirToLight = L / dist;
 
-        glm::vec3 lightToPoint = glm::normalize(Pi - glm::vec3(position.position));
-
-        float cosAngle = glm::dot(glm::normalize(direction), lightToPoint);
+        // direction ja e normalizada no construtor; luz->ponto e simplesmente -dirToLight
+        float cosAngle = glm::dot(direction, -dirToLight);
 
         if (cosAngle < cutoffCos)
             return false;

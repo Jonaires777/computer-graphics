@@ -1,0 +1,33 @@
+#pragma once
+#include <vector>
+#include <cfloat>
+#include "model/BVH.h"
+#include "model/ObjectCache.h"
+#include "model/Objects/Mesh.h"
+#include "model/Ray.h"
+
+// Resultado do raio mais proximo na cena
+struct SceneHit {
+    const ObjectCache* item = nullptr; // objeto atingido (nullptr = nada)
+    float t = FLT_MAX;
+    HitRecord meshHit;                 // valido quando item->isMesh
+};
+
+// BVH sobre os objetos da cena (nivel de cima). Cada Mesh tem a sua propria BVH de triangulos.
+// Planos (AABB infinita) ficam fora da arvore e sao testados sempre.
+// A cena e estatica: construa uma vez com build(); refaca se algum objeto se mover.
+class SceneBVH {
+public:
+    void build(const std::vector<ObjectCache>& objects);
+
+    // Acerto mais proximo (raios primarios / picking)
+    bool intersectClosest(const Ray& ray, SceneHit& hit) const;
+
+    // Raio de sombra: true se algum objeto (exceto 'ignore') bloqueia antes de maxDist
+    bool occluded(const Ray& ray, float maxDist, const Object* ignore) const;
+
+private:
+    std::vector<ObjectCache> items;  // na ordem das folhas da BVH
+    std::vector<ObjectCache> planes;
+    std::vector<BVHNode> nodes;
+};

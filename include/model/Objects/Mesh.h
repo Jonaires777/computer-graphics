@@ -4,6 +4,7 @@
 #include <vector>
 #include <limits>
 #include "model/AABB.h"
+#include "model/BVH.h"
 #include <iostream>
 
 struct HitRecord {
@@ -16,6 +17,7 @@ class Mesh : public Object {
 public:
     std::vector<Triangle> triangles;
     AABB boundingBox;
+    std::vector<BVHNode> bvh; // BVH sobre os triangulos (em espaco local); bvh[0] e a raiz
 
     unsigned char* textureData = nullptr;
     int texWidth = 0, texHeight = 0, texChannels = 0;
@@ -32,6 +34,10 @@ public:
     bool intersectWithHitRecord(const Ray& ray, HitRecord& hit) const;
     glm::vec3 getNormalFromHit(const HitRecord& hit, const glm::vec3& Pi) const;
 
+    // Para raios de sombra: retorna true no PRIMEIRO triangulo com 0.001 < t < maxDist
+    // (nao precisa achar o mais proximo, so saber se existe algum bloqueando).
+    bool intersectAny(const Ray& ray, float maxDist) const;
+
     void loadTexture(const std::string& path);
 
     void loadFromObj(const std::string& path);
@@ -39,6 +45,10 @@ public:
     glm::vec3 getDiffuseColor(const HitRecord& hit) const;
 
     void updateAABB();
+
+    // (Re)constroi a BVH. REORDENA 'triangles': chame antes de guardar ponteiros para triangulos.
+    // Chamada automaticamente no construtor e em loadFromObj.
+    void rebuildBVH();
 
     virtual AABB getAABB() const override;
 

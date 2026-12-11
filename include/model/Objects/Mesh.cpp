@@ -19,6 +19,27 @@ Mesh::Mesh(const std::vector<Triangle>& tris) : triangles(tris) {
         boundingBox.max = glm::max(boundingBox.max, glm::vec3(tri.v1.position));
         boundingBox.max = glm::max(boundingBox.max, glm::vec3(tri.v2.position));
     }
+    rebuildBVH();
+}
+
+void Mesh::rebuildBVH() {
+    std::vector<AABB> boxes;
+    boxes.reserve(triangles.size());
+    for (const auto& tri : triangles) {
+        AABB b = tri.getAABB();
+        // pequena folga: evita caixas de espessura zero (triangulos alinhados aos eixos)
+        b.min -= glm::vec3(1e-5f);
+        b.max += glm::vec3(1e-5f);
+        boxes.push_back(b);
+    }
+
+    std::vector<int> order;
+    ::buildBVH(boxes, bvh, order);
+
+    std::vector<Triangle> sorted;
+    sorted.reserve(triangles.size());
+    for (int idx : order) sorted.push_back(triangles[idx]);
+    triangles.swap(sorted);
 }
 
 // Implementação da classe base (apenas para compatibilidade de interface)
@@ -37,37 +58,104 @@ glm::vec3 Mesh::getNormal(const glm::vec3& Pi, const glm::vec3& rayDir) const {
 }
 
 bool Mesh::intersectWithHitRecord(const Ray& ray, HitRecord& hit) const {
-    Ray localRay = Operations::transformRay(ray, this->invModel);
-    
+    // Com model identidade o raio ja esta em espaco local, e a AABB local == AABB de mundo,
+    // que quem chama ja testou. Entao so transformamos/testamos quando ha transformacao.
+    const bool transformed = !isIdentity;
+    const Ray localRay = transformed ? Operations::transformRay(ray, this->invModel) : ray;
+
+    if (bvh.empty()) return false;
+
     float tNear, tFar;
-    if (!boundingBox.intersect(localRay, tNear, tFar)) {
+    if (transformed && !bvh[0].box.intersect(localRay, tNear, tFar)) {
         return false;
     }
 
+    // Travessia da BVH: visita primeiro o filho mais proximo e descarta caixas que comecam
+    // depois do acerto mais proximo ja encontrado (hit.t). hit.t pode vir pre-preenchido pelo
+    // chamador com o melhor t da cena, o que descarta ainda mais.
+    struct Entry { int node; float tNear; };
+    Entry stack[BVH_STACK_SIZE];
+    int sp = 0;
+    stack[sp++] = { 0, -FLT_MAX };
+
     bool hasHit = false;
-    for (const auto& tri : triangles) {
-        float t_tri, u_tri, v_tri;
-        if (tri.intersectBaricentric(localRay, t_tri, u_tri, v_tri)) {
-            if (t_tri < hit.t && t_tri > 0.001f) {
-                hit.t = t_tri;
-                hit.hitTriangle = &tri;
-                hit.u = u_tri;
-                hit.v = v_tri;
-                hasHit = true;
+    while (sp > 0) {
+        const Entry e = stack[--sp];
+        if (e.tNear > hit.t) continue;
+        const BVHNode& node = bvh[e.node];
+
+        if (node.count > 0) {
+            for (int i = node.left; i < node.left + node.count; ++i) {
+                const Triangle& tri = triangles[i];
+                float t_tri, u_tri, v_tri;
+                if (tri.intersectBaricentric(localRay, t_tri, u_tri, v_tri) && t_tri < hit.t && t_tri > 0.001f) {
+                    hit.t = t_tri;
+                    hit.hitTriangle = &tri;
+                    hit.u = u_tri;
+                    hit.v = v_tri;
+                    hasHit = true;
+                }
+            }
+            continue;
+        }
+
+        float tA, tB, f;
+        const bool hitA = bvh[node.left].box.intersect(localRay, tA, f) && tA <= hit.t;
+        const bool hitB = bvh[node.left + 1].box.intersect(localRay, tB, f) && tB <= hit.t;
+        if (hitA && hitB) {
+            // empilha o mais distante primeiro, para o mais proximo sair antes
+            if (tA <= tB) { stack[sp++] = { node.left + 1, tB }; stack[sp++] = { node.left, tA }; }
+            else          { stack[sp++] = { node.left, tA };     stack[sp++] = { node.left + 1, tB }; }
+        }
+        else if (hitA) stack[sp++] = { node.left, tA };
+        else if (hitB) stack[sp++] = { node.left + 1, tB };
+    }
+    return hasHit;
+}
+
+bool Mesh::intersectAny(const Ray& ray, float maxDist) const {
+    const bool transformed = !isIdentity;
+    const Ray localRay = transformed ? Operations::transformRay(ray, this->invModel) : ray;
+
+    if (bvh.empty()) return false;
+
+    float tNear, tFar;
+    if (transformed && !bvh[0].box.intersect(localRay, tNear, tFar)) {
+        return false;
+    }
+
+    int stack[BVH_STACK_SIZE];
+    int sp = 0;
+    stack[sp++] = 0;
+
+    while (sp > 0) {
+        const BVHNode& node = bvh[stack[--sp]];
+
+        if (node.count > 0) {
+            for (int i = node.left; i < node.left + node.count; ++i) {
+                float t_tri, u_tri, v_tri;
+                if (triangles[i].intersectBaricentric(localRay, t_tri, u_tri, v_tri) && t_tri > 0.001f && t_tri < maxDist) {
+                    return true;
+                }
+            }
+            continue;
+        }
+
+        for (int child = node.left; child <= node.left + 1; ++child) {
+            if (bvh[child].box.intersect(localRay, tNear, tFar) && tNear <= maxDist) {
+                stack[sp++] = child;
             }
         }
     }
-    return hasHit;
+    return false;
 }
 
 glm::vec3 Mesh::getNormalFromHit(const HitRecord& hit, const glm::vec3& Pi) const {
     if (!hit.hitTriangle) return glm::vec3(0.0f);
 
-    glm::vec3 nLocal = hit.hitTriangle->getNormal(Pi, glm::vec3(0.0f));
-
-    glm::vec3 nWorld = glm::normalize(this->normalMatrix * nLocal);
-
-    return nWorld;
+    // normal do triangulo ja pre-calculada; so transforma se a malha tiver model != identidade
+    const glm::vec3& nLocal = hit.hitTriangle->nLocal;
+    return isIdentity ? nLocal : glm::normalize(this->normalMatrix * nLocal);
 }
 
 AABB Mesh::getAABB() const {
@@ -168,6 +256,7 @@ void Mesh::loadFromObj(const std::string& path) {
         }
     }
     this->updateAABB();
+    this->rebuildBVH();
 }
 
 AABB Mesh::getWorldAABB() const {

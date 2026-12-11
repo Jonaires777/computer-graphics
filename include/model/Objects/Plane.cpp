@@ -24,6 +24,7 @@ Plane::Plane(
 
 bool Plane::intersect(const Ray& ray, float& t_out) const
 {
+    if (isIdentity) return intersectLocal(ray, t_out);
     Ray localRay = transformRay(ray, invModel);
     return intersectLocal(localRay, t_out);
 }
@@ -49,7 +50,6 @@ glm::vec3 Plane::getNormal(const glm::vec3& Pi, const glm::vec3& rayDir) const
     glm::vec3 normalLocal = glm::normalize(glm::vec3(normal_n));
 
     // -------- TRANSFORMA PARA WORLD --------
-    glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(model)));
     glm::vec3 normalWorld = glm::normalize(normalMatrix * normalLocal);
 
     // -------- GARANTE ORIENTAÇÃO --------

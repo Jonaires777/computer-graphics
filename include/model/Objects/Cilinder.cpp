@@ -48,18 +48,22 @@ bool Cilinder::intersect(const Ray& ray, float& t_out) const
 
 bool Cilinder::intersect(const Ray& ray, float& t_out, int& hitPart) const
 {
+    if (isIdentity) return intersectLocal(ray, t_out, hitPart);
     Ray localRay = transformRay(ray, invModel);
     return intersectLocal(localRay, t_out, hitPart);
 }
 
 bool Cilinder::intersectLocal(const Ray& ray, float& t_out, int& hitPart) const {
-    glm::vec3 dc = glm::normalize(glm::vec3(direction));
-    glm::vec3 dr = glm::normalize(glm::vec3(ray.direction));
+    // direction e ray.direction ja sao normalizados nos construtores
+    glm::vec3 dc = glm::vec3(direction);
+    glm::vec3 dr = glm::vec3(ray.direction);
     glm::vec3 w = glm::vec3(ray.origin.position) - glm::vec3(baseCenter.position);
 
-    float a = glm::dot(dr, dr) - glm::pow(glm::dot(dr, dc), 2);
-    float b = 2.0f * (glm::dot(dr, w) - glm::dot(dr, dc) * glm::dot(w, dc));
-    float c = glm::dot(w, w) - glm::pow(glm::dot(w, dc), 2) - radius * radius;
+    float dr_dc = glm::dot(dr, dc);
+    float w_dc = glm::dot(w, dc);
+    float a = glm::dot(dr, dr) - dr_dc * dr_dc;
+    float b = 2.0f * (glm::dot(dr, w) - dr_dc * w_dc);
+    float c = glm::dot(w, w) - w_dc * w_dc - radius * radius;
 
     float delta = b * b - 4 * a * c;
     float t_cylinder = std::numeric_limits<float>::infinity();
@@ -133,8 +137,8 @@ bool Cilinder::intersectLocal(const Ray& ray, float& t_out, int& hitPart) const 
 glm::vec3 Cilinder::getNormal(const glm::vec3& Pi, const glm::vec3& rayDir) const
 {
     // Esta versão recalcula qual parte foi atingida (menos eficiente mas thread-safe)
-    glm::vec3 Pi_local = glm::vec3(invModel * glm::vec4(Pi, 1.0f));
-    glm::vec3 dc = glm::normalize(glm::vec3(direction));
+    glm::vec3 Pi_local = isIdentity ? Pi : glm::vec3(invModel * glm::vec4(Pi, 1.0f));
+    glm::vec3 dc = glm::vec3(direction);
     glm::vec3 pc = glm::vec3(baseCenter.position);
 
     // Determina qual parte foi atingida baseado na posição
@@ -153,9 +157,9 @@ glm::vec3 Cilinder::getNormal(const glm::vec3& Pi, const glm::vec3& rayDir) cons
 
 glm::vec3 Cilinder::getNormal(const glm::vec3& Pi, const glm::vec3& rayDir, int hitPart) const
 {
-    glm::vec3 Pi_local = glm::vec3(invModel * glm::vec4(Pi, 1.0f));
+    glm::vec3 Pi_local = isIdentity ? Pi : glm::vec3(invModel * glm::vec4(Pi, 1.0f));
 
-    glm::vec3 dc = glm::normalize(glm::vec3(direction));
+    glm::vec3 dc = glm::vec3(direction);
     glm::vec3 pc = glm::vec3(baseCenter.position);
 
     glm::vec3 normalLocal;
@@ -171,7 +175,6 @@ glm::vec3 Cilinder::getNormal(const glm::vec3& Pi, const glm::vec3& rayDir, int 
         normalLocal = glm::normalize(v - proj);
     }
 
-    glm::mat3 normalMatrix = glm::transpose(glm::inverse(glm::mat3(model)));
     glm::vec3 normalWorld = glm::normalize(normalMatrix * normalLocal);
 
     if (glm::dot(normalWorld, rayDir) > 0.0f)

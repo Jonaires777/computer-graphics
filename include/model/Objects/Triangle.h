@@ -12,6 +12,11 @@ struct Triangle : public Object
 	Point v2;
 	glm::vec2 uv0, uv1, uv2;
 
+	// Pre-calculados no construtor (antes eram recalculados a cada teste de raio)
+	glm::vec3 e1;     // v1 - v0
+	glm::vec3 e2;     // v2 - v0
+	glm::vec3 nLocal; // normal normalizada em espaco local
+
 	Triangle(
 		const Point& v0 = {},
 		const Point& v1 = {},

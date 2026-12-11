@@ -14,28 +14,44 @@ glm::vec3 shade(
     const std::vector<Light*>& lights,
     const glm::vec3& I_A,
     const Object& hitObject,
-    const std::vector<ObjectCache>& sceneCache,
+    const Mesh* hitMesh,
+    const Material& mat,
+    const SceneBVH& scene,
     const HitRecord& mainHit
 ) {
     using namespace Operations;
 
-    glm::vec3 D = glm::normalize(glm::vec3(ray.direction));
-    glm::vec3 v = glm::normalize(-D);
+    // ray.direction ja e normalizada no construtor do Ray
+    glm::vec3 D = glm::vec3(ray.direction);
+    glm::vec3 v = -D;
 
-    glm::vec3 Kd_atual = hitObject.K_diffuse;
-    const Mesh* meshPtr = dynamic_cast<const Mesh*>(&hitObject);
-
-    if (meshPtr && meshPtr->hasTexture) {
-        Kd_atual = meshPtr->getDiffuseColor(mainHit);
+    glm::vec3 Kd_atual = mat.Kd;
+    if (hitMesh && hitMesh->hasTexture) {
+        Kd_atual = hitMesh->getDiffuseColor(mainHit);
     }
 
-    glm::vec3 I_total = hitObject.K_ambient * Kd_atual * I_A;
+    glm::vec3 I_total = mat.Ka * Kd_atual * I_A;
 
     for (const Light* light : lights) {
+        // Luz apagada nao contribui: nao gasta raio de sombra com ela
+        if (light->intensity == glm::vec3(0.0f))
+            continue;
+
         glm::vec3 l;
         float dist, attenuation;
 
         if (!light->illuminate(Pi, l, dist, attenuation))
+            continue;
+
+        // Calcula a contribuicao ANTES do raio de sombra: se ela e exatamente zero
+        // (ex.: face de costas para a luz e sem brilho especular), o raio de sombra e inutil.
+        glm::vec3 r = glm::normalize(2.0f * glm::dot(n, l) * n - l);
+
+        glm::vec3 I_diff = compMul(light->intensity, Kd_atual) * glm::max(0.0f, glm::dot(l, n));
+        glm::vec3 I_spec = compMul(light->intensity, mat.Ks) * std::pow(glm::max(0.0f, glm::dot(v, r)), mat.shininess);
+
+        glm::vec3 contribution = attenuation * (I_diff + I_spec);
+        if (contribution == glm::vec3(0.0f))
             continue;
 
         glm::vec3 shadow_origin = Pi + 1e-4f * n;
@@ -44,46 +60,11 @@ glm::vec3 shade(
             glm::vec4(l, 0.0f)
         };
 
-        bool inShadow = false;
+        // Sombra: qualquer objeto (exceto o proprio) entre o ponto e a luz
+        if (scene.occluded(shadow_ray, dist, &hitObject))
+            continue;
 
-        for (const auto& item : sceneCache) {
-            if (item.ptr == &hitObject) continue;
-
-            if (!item.isPlane) {
-                float tNear, tFar;
-                if (!item.box.intersect(shadow_ray, tNear, tFar)) continue;
-                if (tNear > dist) continue;
-            }
-
-            float t;
-            bool hit = false;
-
-            if (item.isMesh) {
-                Mesh* meshPtr = static_cast<Mesh*>(item.ptr);
-                HitRecord hr;
-                if (meshPtr->intersectWithHitRecord(shadow_ray, hr)) {
-                    t = hr.t;
-                    hit = true;
-                }
-            }
-            else {
-                hit = item.ptr->intersect(shadow_ray, t);
-            }
-
-            if (hit && t > 0.001f && t < dist) {
-                inShadow = true;
-                break;
-            }
-        }
-
-        if (inShadow) continue;
-
-        glm::vec3 r = glm::normalize(2.0f * glm::dot(n, l) * n - l);
-
-        glm::vec3 I_diff = compMul(light->intensity, Kd_atual) * glm::max(0.0f, glm::dot(l, n));
-        glm::vec3 I_spec = compMul(light->intensity, hitObject.K_specular) * std::pow(glm::max(0.0f, glm::dot(v, r)), hitObject.shininess);
-
-        I_total += attenuation * (I_diff + I_spec);
+        I_total += contribution;
     }
 
     return glm::clamp(I_total, glm::vec3(0), glm::vec3(1));

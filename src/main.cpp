@@ -23,9 +23,14 @@
 #include "model/ObjectCache.h"
 #include "model/Tile.h"
 #include "model/Camera.h"
+#include "model/SceneBVH.h"
+#include "operations/ThreadPool.h"
 #include <iostream>
 #include <thread>
 #include <atomic>
+#include <chrono>
+#include <cstring>
+#include <algorithm>
 
 using namespace Operations;
 
@@ -33,6 +38,16 @@ using namespace Operations;
 #define MAX_WIDHT 500
 
 #define USE_GPU_ENGINE 0
+
+// Resolucao dinamica: enquanto a camera se move, renderiza em (MAX / LOW_RES_DIVISOR) e estica na tela.
+// Depois de SETTLE_SECONDS sem movimento, renderiza uma vez em resolucao cheia.
+#define LOW_RES_DIVISOR 2
+#define SETTLE_SECONDS 0.15
+
+// Velocidade da camera em unidades (metros) por SEGUNDO, independente do FPS
+#define MOVE_SPEED 3.0f
+// Limite do deltaTime: um quadro travado (ex.: arrastando a janela) nao "teleporta" a camera
+#define MAX_DELTA_TIME 0.1
 
 bool lightOn = true;
 bool triggerPick = false;
@@ -43,6 +58,7 @@ bool moveLeft = false;
 bool moveRight = false;
 double lastX = 250, lastY = 250;
 bool firstMouse = true;
+bool mouseMoved = false; // houve evento de mouse desde o ultimo quadro
 
 
 extern "C"
@@ -110,6 +126,7 @@ static void mouse_callback(GLFWwindow* window, double xpos, double ypos)
 
     camera->rotate(dx, dy);
     cameraDirty = true;
+    mouseMoved = true;
 }
 
 static void mouse_button_callback(GLFWwindow* window, int button, int action, int mods) {
@@ -122,11 +139,11 @@ void renderTiles(
     const Tile& tile,
     int nCol, int nLin,
     float wJanela, float hJanela,
-    Camera& camera,
-    const std::vector<ObjectCache>& sceneCache,
+    const Camera& camera,
+    const SceneBVH& scene,
     const std::vector<Light*>& lights,
     const glm::vec3& I_A,
-    std::vector<glm::vec3>& framebuffer
+    unsigned char* pixels                           // RGB8, nCol * nLin * 3
 ) {
     float Dx = wJanela / nCol;
     float Dy = hJanela / nLin;
@@ -141,125 +158,73 @@ void renderTiles(
             Ray ray = camera.generateRay(px, py);
 
             glm::vec3 color = I_A;
-            float t_min = FLT_MAX;
-            Object* hitObject = nullptr;
-            HitRecord bestMeshHit;
 
-            for (const auto& item : sceneCache) {
+            SceneHit sceneHit;
+            scene.intersectClosest(ray, sceneHit);
+            const ObjectCache* hitItem = sceneHit.item;
+            const float t_min = sceneHit.t;
+            const HitRecord& bestMeshHit = sceneHit.meshHit;
 
-                if (!item.isPlane) {
-                    float tNear, tFar;
-                    if (!item.box.intersect(ray, tNear, tFar)) {
-                        continue;
-                    }
-                }
-
-                if (item.isMesh) {
-                    Mesh* meshPtr = static_cast<Mesh*>(item.ptr);
-                    HitRecord currentHit;
-                    if (meshPtr->intersectWithHitRecord(ray, currentHit) && currentHit.t < t_min) {
-                        t_min = currentHit.t;
-                        hitObject = meshPtr;
-                        bestMeshHit = currentHit;
-                    }
-                }
-                else {
-                    float t;
-                    if (item.ptr->intersect(ray, t) && t < t_min) {
-                        t_min = t;
-                        hitObject = item.ptr;
-                        bestMeshHit.hitTriangle = nullptr;
-                        bestMeshHit.t = t;
-                    }
-                }
-            }
-
-            if (hitObject) {
-                glm::vec3 Pi_world = glm::vec3(ray.origin.position) + t_min * glm::normalize(glm::vec3(ray.direction));
-                glm::vec3 viewDir = glm::normalize(glm::vec3(ray.direction));
-                glm::vec3 Pi_local = glm::vec3(hitObject->invModel * glm::vec4(Pi_world, 1.0f));
+            if (hitItem) {
+                const Object* hitObject = hitItem->ptr;
+                // ray.direction ja e normalizada no construtor do Ray
+                glm::vec3 viewDir = glm::vec3(ray.direction);
+                glm::vec3 Pi_world = glm::vec3(ray.origin.position) + t_min * viewDir;
+                glm::vec3 Pi_local = hitObject->isIdentity
+                    ? Pi_world
+                    : glm::vec3(hitObject->invModel * glm::vec4(Pi_world, 1.0f));
                 glm::vec3 n_world;
 
-                Mesh* meshPtr = dynamic_cast<Mesh*>(hitObject);
-                if (meshPtr) {
-                    n_world = meshPtr->getNormalFromHit(bestMeshHit, Pi_local);
-                    const Triangle* tri = bestMeshHit.hitTriangle;
-                    if (tri) {
-                        meshPtr->K_ambient = tri->K_ambient;
-                        meshPtr->K_diffuse = tri->K_diffuse;
-                        meshPtr->K_specular = tri->K_specular;
-                        meshPtr->shininess = tri->shininess;
+                // Material local ao pixel (antes era escrito no objeto, compartilhado entre threads)
+                Material mat{ hitObject->K_ambient, hitObject->K_diffuse, hitObject->K_specular, hitObject->shininess };
+                const Mesh* hitMesh = nullptr;
+
+                if (hitItem->isMesh) {
+                    hitMesh = static_cast<const Mesh*>(hitObject);
+                    n_world = hitMesh->getNormalFromHit(bestMeshHit, Pi_local);
+                    if (const Triangle* tri = bestMeshHit.hitTriangle) {
+                        mat = { tri->K_ambient, tri->K_diffuse, tri->K_specular, tri->shininess };
                     }
                 }
                 else {
                     n_world = hitObject->getNormal(Pi_local, viewDir);
                 }
 
-                color = shade(Pi_world, n_world, ray, lights, I_A, *hitObject, sceneCache, bestMeshHit);
+                color = shade(Pi_world, n_world, ray, lights, I_A, *hitObject, hitMesh, mat, scene, bestMeshHit);
             }
 
-            framebuffer[l * nCol + c] = color;
+            unsigned char* px8 = pixels + (size_t(l) * nCol + c) * 3;
+            px8[0] = (unsigned char)(glm::clamp(color.r, 0.0f, 1.0f) * 255.0f);
+            px8[1] = (unsigned char)(glm::clamp(color.g, 0.0f, 1.0f) * 255.0f);
+            px8[2] = (unsigned char)(glm::clamp(color.b, 0.0f, 1.0f) * 255.0f);
         }
     }
 }
 
-Object* pickObject(Camera& camera, const std::vector<ObjectCache>& sceneCache) {
+Object* pickObject(const Camera& camera, const SceneBVH& scene) {
     Ray ray = camera.generateRay(0.0f, 0.0f); // Centro da tela
-
-    float t_min = FLT_MAX;
-    Object* hitObject = nullptr;
-
-    for (const auto& item : sceneCache) {
-        float t;
-        if (!item.isPlane) {
-            float tNear, tFar;
-            if (!item.box.intersect(ray, tNear, tFar)) continue;
-        }
-
-        if (item.isMesh) {
-            Mesh* meshPtr = static_cast<Mesh*>(item.ptr);
-            HitRecord hr;
-            if (meshPtr->intersectWithHitRecord(ray, hr)) {
-                if (hr.t < t_min) {
-                    t_min = hr.t;
-                    hitObject = item.ptr;
-                }
-            }
-        }
-        else {
-            if (item.ptr->intersect(ray, t)) {
-                if (t < t_min) {
-                    t_min = t;
-                    hitObject = item.ptr;
-                }
-            }
-        }
-    }
-    return hitObject;
+    SceneHit hit;
+    return scene.intersectClosest(ray, hit) ? hit.item->ptr : nullptr;
 }
 
-bool isAheadOfCamera(const AABB& box, const Camera& camera) {
-    glm::vec3 camPos = glm::vec3(camera.position.position);
-    glm::vec3 camDir = camera.forward;
-
-    glm::vec3 corners[8] = {
-        {box.min.x, box.min.y, box.min.z}, {box.max.x, box.min.y, box.min.z},
-        {box.min.x, box.max.y, box.min.z}, {box.max.x, box.max.y, box.min.z},
-        {box.min.x, box.min.y, box.max.z}, {box.max.x, box.min.y, box.max.z},
-        {box.min.x, box.max.y, box.max.z}, {box.max.x, box.max.y, box.max.z}
-    };
-
-    for (int i = 0; i < 8; i++) {
-        glm::vec3 dirToPoint = corners[i] - camPos;
-        if (glm::dot(dirToPoint, camDir) > -1.0f) {
-            return true;
-        }
-    }
-    return false;
-}
-
-int main(void)
+int main(int argc, char** argv)
 {
+    // Modo benchmark: "mygame.exe --bench" renderiza BENCH_FRAMES quadros girando a camera 360 graus,
+    // imprime o tempo medio de render (so CPU, sem o swap) e fecha.
+    bool benchMode = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--bench") == 0) benchMode = true;
+    // "--dump <pasta>": no modo bench, salva alguns quadros como .ppm (para comparar imagens)
+    const char* dumpDir = nullptr;
+    // "--lowres": no modo bench, mede a resolucao reduzida (a usada em movimento)
+    bool benchLowRes = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--lowres") == 0) benchLowRes = true;
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::strcmp(argv[i], "--dump") == 0) dumpDir = argv[i + 1];
+    const int BENCH_FRAMES = 36;
+    int benchCount = 0;
+    double benchTotalMs = 0.0, benchMinMs = 1e9, benchMaxMs = 0.0;
 
     if (!glfwInit())
         return -1;
@@ -286,8 +251,10 @@ int main(void)
     glfwSetKeyCallback(window, key_callback);
     glfwSetMouseButtonCallback(window, mouse_button_callback);
 
-    glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
-    glfwSetCursorPosCallback(window, mouse_callback);
+    if (!benchMode) {
+        glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+        glfwSetCursorPosCallback(window, mouse_callback);
+    }
 
     glfwMakeContextCurrent(window);
     gladLoadGLLoader((GLADloadproc)glfwGetProcAddress);
@@ -301,6 +268,11 @@ int main(void)
 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    // Linhas RGB de larguras como 250 px (750 bytes) nao sao multiplas de 4:
+    // sem isso o upload da imagem em baixa resolucao sai distorcido.
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    int texW = MAX_WIDHT, texH = MAX_HEIGHT; // tamanho atual da textura na GPU
 
 #pragma region report opengl errors to std
     glEnable(GL_DEBUG_OUTPUT);
@@ -564,11 +536,7 @@ int main(void)
         glm::mat4 invT = Operations::translate(-center); // Leva para a origem (0,0,0) para girar
 
         // Ordem: T * R * invT
-        giftMesh->model = T * R * invT;
-        giftMesh->invModel = glm::inverse(giftMesh->model);
-
-        // Matriz de normais para a luz bater corretamente nas faces giradas
-        giftMesh->normalMatrix = glm::transpose(glm::inverse(glm::mat3(giftMesh->model)));
+        giftMesh->setTransform(T * R * invT);
 
         objects.push_back(std::move(giftMesh));
     }
@@ -1265,9 +1233,7 @@ int main(void)
         glm::mat4 T = Operations::translate(pivot);
         glm::mat4 invT = Operations::translate(-pivot);
 
-        kbMesh->model = T * R * invT;
-        kbMesh->invModel = glm::inverse(kbMesh->model);
-        kbMesh->normalMatrix = glm::transpose(glm::inverse(glm::mat3(kbMesh->model)));
+        kbMesh->setTransform(T * R * invT);
 
         objects.push_back(std::move(kbMesh));
     }
@@ -1325,9 +1291,7 @@ int main(void)
         glm::mat4 T = Operations::translate(pivot);
         glm::mat4 invT = Operations::translate(-pivot);
 
-        mouseMesh->model = T * R * invT;
-        mouseMesh->invModel = glm::inverse(mouseMesh->model);
-        mouseMesh->normalMatrix = glm::transpose(glm::inverse(glm::mat3(mouseMesh->model)));
+        mouseMesh->setTransform(T * R * invT);
 
         objects.push_back(std::move(mouseMesh));
     }
@@ -1383,9 +1347,7 @@ int main(void)
         glm::mat4 T = Operations::translate(pivot);
         glm::mat4 invT = Operations::translate(-pivot);
 
-        chairMesh->model = T * R * invT;
-        chairMesh->invModel = glm::inverse(chairMesh->model);
-        chairMesh->normalMatrix = glm::transpose(glm::inverse(glm::mat3(chairMesh->model)));
+        chairMesh->setTransform(T * R * invT);
 
         objects.push_back(std::move(chairMesh));
     }
@@ -1472,9 +1434,7 @@ int main(void)
         glm::mat4 T = Operations::translate(hingePos);
 
         // Como criamos a porta com a dobradiça em (0,0,0), não precisamos de invT para o pivô
-        openDoorMesh->model = T * R;
-        openDoorMesh->invModel = glm::inverse(openDoorMesh->model);
-        openDoorMesh->normalMatrix = glm::transpose(glm::inverse(glm::mat3(openDoorMesh->model)));
+        openDoorMesh->setTransform(T * R);
 
         objects.push_back(std::move(openDoorMesh));
     }
@@ -1546,8 +1506,27 @@ int main(void)
 
     glm::vec3 I_A(0.2f, 0.2f, 0.2f);
 
-    std::vector<glm::vec3> framebuffer(MAX_WIDHT * MAX_HEIGHT);
     static std::vector<unsigned char> pixelBuffer(MAX_WIDHT * MAX_HEIGHT * 3);
+
+    // Cache de todos os objetos: a cena e estatica, entao AABB/tipo sao calculados uma vez so
+    // (antes era refeito todo quadro, com 2 dynamic_cast por objeto).
+    std::vector<ObjectCache> allObjects;
+    allObjects.reserve(objects.size());
+    for (auto& obj : objects) {
+        ObjectCache cache;
+        cache.ptr = obj.get();
+        Mesh* meshPtr = dynamic_cast<Mesh*>(obj.get());
+        cache.box = meshPtr ? meshPtr->getWorldAABB() : obj->getAABB();
+        cache.isPlane = (dynamic_cast<Plane*>(cache.ptr) != nullptr);
+        cache.isMesh = (meshPtr != nullptr);
+        allObjects.push_back(cache);
+    }
+    // BVH da cena (construida uma vez: a cena e estatica). Cada Mesh ja tem a sua BVH de triangulos.
+    SceneBVH scene;
+    scene.build(allObjects);
+
+    // Threads de render criadas uma vez (a thread principal tambem trabalha, dai o "- 1")
+    ThreadPool renderPool(std::max(1, (int)std::thread::hardware_concurrency()) - 1);
 
     float vertices[] = {
          1.0f,  1.0f, 0.0f,  1.0f, 0.0f,
@@ -1580,12 +1559,21 @@ int main(void)
     double lastTime = glfwGetTime();
     int nbFrames = 0;
 
+    double prevFrameTime = glfwGetTime();
+    double lastInteractionTime = -1e9; // ultimo instante com teclado/mouse movendo a camera
+    bool lastRenderLowRes = false;     // a imagem na tela esta em baixa resolucao?
+    int lastRenderW = MAX_WIDHT, lastRenderH = MAX_HEIGHT;
+
     while (!glfwWindowShouldClose(window))
     {
 
         glfwPollEvents();
 
-        float speed = 0.4f;
+        double frameNow = glfwGetTime();
+        float deltaTime = (float)std::min(frameNow - prevFrameTime, MAX_DELTA_TIME);
+        prevFrameTime = frameNow;
+
+        float speed = MOVE_SPEED * deltaTime; // distancia a andar neste quadro
         if (moveForward)  camera.moveForward(speed);
         if (moveBackward) camera.moveForward(-speed);
         if (moveLeft)     camera.moveRight(-speed);
@@ -1594,31 +1582,16 @@ int main(void)
         bool moving = moveForward || moveBackward || moveLeft || moveRight;
         cameraDirty |= moving;
 
-        std::vector<ObjectCache> sceneCache;
-        sceneCache.reserve(objects.size());
+        double now = glfwGetTime();
+        if (moving || mouseMoved) lastInteractionTime = now;
+        mouseMoved = false;
 
-        for (auto& obj : objects) {
-            ObjectCache cache;
-            cache.ptr = obj.get();
-            Mesh* meshPtr = dynamic_cast<Mesh*>(obj.get());
-
-            if (meshPtr) {
-                cache.box = meshPtr->getWorldAABB();
-            }
-            else {
-                cache.box = obj->getAABB();
-            }
-
-            cache.isPlane = (dynamic_cast<Plane*>(cache.ptr) != nullptr);
-            cache.isMesh = (meshPtr != nullptr);
-
-            if (cache.isPlane || isAheadOfCamera(cache.box, camera)) {
-                sceneCache.push_back(cache);
-            }
-        }
+        bool wantLowRes = benchMode ? benchLowRes : (now - lastInteractionTime) < SETTLE_SECONDS;
+        // Parou de mexer e a imagem na tela ainda e a de baixa resolucao: refaz em resolucao cheia
+        if (!wantLowRes && lastRenderLowRes) cameraDirty = true;
 
         if (triggerPick) {
-            Object* clicked = pickObject(camera, sceneCache);
+            Object* clicked = pickObject(camera, scene);
             if (clicked == interruptorPtr) {
                 lightOn = !lightOn;
                 spotSofa->intensity = lightOn ? glm::vec3(1.0f) : glm::vec3(0.0f);
@@ -1662,47 +1635,68 @@ int main(void)
             triggerPick = false;
         }
 
+        if (benchMode) {
+            camera.rotate(glm::two_pi<float>() / BENCH_FRAMES, 0.0f);
+            cameraDirty = true;
+        }
+
         if (cameraDirty) {
             cameraDirty = false;
+            auto renderStart = std::chrono::high_resolution_clock::now();
 
             float wJanela = 0.6f;
             float hJanela = 0.6f;
-            int nCol = MAX_WIDHT, nLin = MAX_HEIGHT;
-
-            std::fill(framebuffer.begin(), framebuffer.end(), I_A);
+            int divisor = wantLowRes ? LOW_RES_DIVISOR : 1;
+            int nCol = MAX_WIDHT / divisor, nLin = MAX_HEIGHT / divisor;
 
             int tileSize = 32;
             std::vector<Tile> tiles;
-            for (int y = 0; y < MAX_HEIGHT; y += tileSize) {
-                for (int x = 0; x < MAX_WIDHT; x += tileSize) {
-                    Tile t = { x, y, std::min(tileSize, MAX_WIDHT - x), std::min(tileSize, MAX_HEIGHT - y) };
+            for (int y = 0; y < nLin; y += tileSize) {
+                for (int x = 0; x < nCol; x += tileSize) {
+                    Tile t = { x, y, std::min(tileSize, nCol - x), std::min(tileSize, nLin - y) };
                     tiles.push_back(t);
                 }
             }
 
-            std::atomic<int> nextTileIndex(0);
-            int numThreads = std::max(1, (int)std::thread::hardware_concurrency());
-            std::vector<std::thread> workers;
-
-            for (int i = 0; i < numThreads; ++i) {
-                workers.emplace_back([&]() {
-                    while (true) {
-                        int index = nextTileIndex.fetch_add(1);
-                        if (index >= tiles.size()) break;
-                        renderTiles(tiles[index], nCol, nLin, wJanela, hJanela, camera, sceneCache, lights, I_A, framebuffer);
-                    }
-                    });
-            }
-            for (auto& w : workers) w.join();
-
-            for (int i = 0; i < MAX_WIDHT * MAX_HEIGHT; i++) {
-                pixelBuffer[i * 3 + 0] = (unsigned char)(glm::clamp(framebuffer[i].r, 0.0f, 1.0f) * 255.0f);
-                pixelBuffer[i * 3 + 1] = (unsigned char)(glm::clamp(framebuffer[i].g, 0.0f, 1.0f) * 255.0f);
-                pixelBuffer[i * 3 + 2] = (unsigned char)(glm::clamp(framebuffer[i].b, 0.0f, 1.0f) * 255.0f);
-            }
+            renderPool.parallelFor((int)tiles.size(), [&](int index) {
+                renderTiles(tiles[index], nCol, nLin, wJanela, hJanela, camera, scene, lights, I_A, pixelBuffer.data());
+            });
 
             glBindTexture(GL_TEXTURE_2D, tex);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, MAX_WIDHT, MAX_HEIGHT, GL_RGB, GL_UNSIGNED_BYTE, pixelBuffer.data());
+            if (nCol != texW || nLin != texH) {
+                // mudou a resolucao: realoca a textura no novo tamanho (o quad continua cobrindo a tela toda)
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, nCol, nLin, 0, GL_RGB, GL_UNSIGNED_BYTE, pixelBuffer.data());
+                texW = nCol;
+                texH = nLin;
+            }
+            else {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, nCol, nLin, GL_RGB, GL_UNSIGNED_BYTE, pixelBuffer.data());
+            }
+            lastRenderLowRes = wantLowRes;
+            lastRenderW = nCol;
+            lastRenderH = nLin;
+
+            if (benchMode) {
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - renderStart).count();
+                benchTotalMs += ms;
+                benchMinMs = std::min(benchMinMs, ms);
+                benchMaxMs = std::max(benchMaxMs, ms);
+                if (dumpDir && benchCount % 4 == 0) {
+                    char path[512];
+                    snprintf(path, sizeof(path), "%s/frame_%02d.ppm", dumpDir, benchCount);
+                    if (FILE* f = fopen(path, "wb")) {
+                        fprintf(f, "P6\n%d %d\n255\n", nCol, nLin);
+                        fwrite(pixelBuffer.data(), 1, size_t(nCol) * nLin * 3, f);
+                        fclose(f);
+                    }
+                }
+                if (++benchCount == BENCH_FRAMES) {
+                    printf("BENCH %dx%d | %d quadros | media %.2f ms | min %.2f ms | max %.2f ms | ~%.1f FPS de render\n",
+                        nCol, nLin, BENCH_FRAMES, benchTotalMs / BENCH_FRAMES, benchMinMs, benchMaxMs, 1000.0 * BENCH_FRAMES / benchTotalMs);
+                    fflush(stdout);
+                    glfwSetWindowShouldClose(window, GLFW_TRUE);
+                }
+            }
         }
 
         glViewport(0, 0, 500, 500);
@@ -1722,7 +1716,7 @@ int main(void)
             double msPerFrame = 1000.0 / double(nbFrames);
 
             char title[256];
-            sprintf(title, "FPS: %d  (%.2f ms/frame)", nbFrames, msPerFrame);
+            sprintf(title, "FPS: %d  (%.2f ms/frame)  %dx%d", nbFrames, msPerFrame, lastRenderW, lastRenderH);
 
             glfwSetWindowTitle(window, title);
 
