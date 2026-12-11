@@ -42,7 +42,7 @@ using namespace Operations;
 
 // Resolucao dinamica: enquanto a camera se move, renderiza em (MAX / LOW_RES_DIVISOR) e estica na tela.
 // Depois de SETTLE_SECONDS sem movimento, renderiza uma vez em resolucao cheia.
-#define LOW_RES_DIVISOR 2
+#define LOW_RES_DIVISOR 3
 #define SETTLE_SECONDS 0.15
 
 // Velocidade da camera em unidades (metros) por SEGUNDO, independente do FPS
