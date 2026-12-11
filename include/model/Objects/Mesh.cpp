@@ -216,6 +216,65 @@ bool Mesh::intersectAny(const Ray& ray, float maxDist) const {
     return false;
 }
 
+int Mesh::intersectPacket(const RayPacket4& packet, int laneMask, float tBest[4], HitRecord hits[4]) const {
+    if (bvh.empty() || laneMask == 0) return 0;
+
+    // Cada entrada da pilha guarda o no e quais raios ainda podem acertar algo dentro dele.
+    struct Entry { int node; int mask; };
+    Entry stack[BVH_STACK_SIZE];
+    int sp = 0;
+    stack[sp++] = { 0, laneMask };
+
+    int hitMask = 0;
+    while (sp > 0) {
+        const Entry e = stack[--sp];
+        const BVHNode& node = bvh[e.node];
+        const __m128 best = _mm_loadu_ps(tBest);
+
+        if (node.count > 0) {
+            for (int i = node.left; i < node.left + node.count; ++i) {
+                const Triangle& tri = triangles[i];
+                __m128 t, u, v;
+                int m = intersectTriangle4(glm::vec3(tri.v0.position), tri.e1, tri.e2, packet,
+                                           _mm_loadu_ps(tBest), t, u, v) & e.mask;
+                if (!m) continue;
+                alignas(16) float ts[4], us[4], vs[4];
+                _mm_store_ps(ts, t); _mm_store_ps(us, u); _mm_store_ps(vs, v);
+                for (int l = 0; l < 4; ++l) {
+                    if (m & (1 << l)) {
+                        tBest[l] = ts[l];
+                        hits[l].t = ts[l];
+                        hits[l].hitTriangle = &tri;
+                        hits[l].u = us[l];
+                        hits[l].v = vs[l];
+                        hitMask |= 1 << l;
+                    }
+                }
+            }
+            continue;
+        }
+
+        __m128 tnA, tnB;
+        const int mA = intersectBox4(bvh[node.left].box, packet, best, tnA) & e.mask;
+        const int mB = intersectBox4(bvh[node.left + 1].box, packet, best, tnB) & e.mask;
+        if (mA && mB) {
+            // visita primeiro o filho em que os raios ativos entram mais cedo
+            alignas(16) float a[4], b[4];
+            _mm_store_ps(a, tnA); _mm_store_ps(b, tnB);
+            float minA = FLT_MAX, minB = FLT_MAX;
+            for (int l = 0; l < 4; ++l) {
+                if (mA & (1 << l)) minA = std::min(minA, a[l]);
+                if (mB & (1 << l)) minB = std::min(minB, b[l]);
+            }
+            if (minA <= minB) { stack[sp++] = { node.left + 1, mB }; stack[sp++] = { node.left, mA }; }
+            else              { stack[sp++] = { node.left, mA };     stack[sp++] = { node.left + 1, mB }; }
+        }
+        else if (mA) stack[sp++] = { node.left, mA };
+        else if (mB) stack[sp++] = { node.left + 1, mB };
+    }
+    return hitMask;
+}
+
 glm::vec3 Mesh::getNormalFromHit(const HitRecord& hit, const glm::vec3& Pi) const {
     if (!hit.hitTriangle) return glm::vec3(0.0f);
 

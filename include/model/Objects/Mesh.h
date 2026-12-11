@@ -7,6 +7,7 @@
 #include <string>
 #include "model/AABB.h"
 #include "model/BVH.h"
+#include "model/RayPacket.h"
 #include <iostream>
 
 struct HitRecord {
@@ -50,6 +51,12 @@ public:
     // Para raios de sombra: retorna true no PRIMEIRO triangulo com 0.001 < t < maxDist
     // (nao precisa achar o mais proximo, so saber se existe algum bloqueando).
     bool intersectAny(const Ray& ray, float maxDist) const;
+
+    // Versao em pacote (4 raios, SSE) de intersectWithHitRecord. SO para malhas com isIdentity
+    // (o pacote esta em espaco de mundo). laneMask: raios ativos. tBest[i]: melhor t atual do raio i
+    // (entrada/saida). hits[i] e preenchido para os raios que acharam um triangulo mais proximo.
+    // Retorna a mascara desses raios.
+    int intersectPacket(const RayPacket4& packet, int laneMask, float tBest[4], HitRecord hits[4]) const;
 
     void loadTexture(const std::string& path);
 

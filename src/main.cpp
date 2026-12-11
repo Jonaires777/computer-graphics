@@ -136,6 +136,56 @@ static void mouse_button_callback(GLFWwindow* window, int button, int action, in
     }
 }
 
+// Cor de um pixel a partir do raio primario e do que ele atingiu.
+static glm::vec3 shadeHit(
+    const Ray& ray,
+    const SceneHit& sceneHit,
+    const SceneBVH& scene,
+    const std::vector<Light*>& lights,
+    const glm::vec3& I_A
+) {
+    const ObjectCache* hitItem = sceneHit.item;
+    if (!hitItem) return I_A;
+
+    const float t_min = sceneHit.t;
+    const HitRecord& bestMeshHit = sceneHit.meshHit;
+    const Object* hitObject = hitItem->ptr;
+    // ray.direction ja e normalizada no construtor do Ray
+    glm::vec3 viewDir = glm::vec3(ray.direction);
+    glm::vec3 Pi_world = glm::vec3(ray.origin.position) + t_min * viewDir;
+    glm::vec3 Pi_local = hitObject->isIdentity
+        ? Pi_world
+        : glm::vec3(hitObject->invModel * glm::vec4(Pi_world, 1.0f));
+    glm::vec3 n_world;
+
+    // Material local ao pixel (antes era escrito no objeto, compartilhado entre threads)
+    Material mat{ hitObject->K_ambient, hitObject->K_diffuse, hitObject->K_specular, hitObject->shininess };
+    const Mesh* hitMesh = nullptr;
+
+    if (hitItem->isMesh) {
+        hitMesh = static_cast<const Mesh*>(hitObject);
+        n_world = hitMesh->getNormalFromHit(bestMeshHit, Pi_local);
+        if (const Triangle* tri = bestMeshHit.hitTriangle) {
+            mat = { tri->K_ambient, tri->K_diffuse, tri->K_specular, tri->shininess };
+        }
+    }
+    else {
+        n_world = hitObject->getNormal(Pi_local, viewDir);
+    }
+
+    return shade(Pi_world, n_world, ray, lights, I_A, *hitObject, hitMesh, mat, scene, bestMeshHit);
+}
+
+static void writePixel(unsigned char* pixels, int nCol, int l, int c, const glm::vec3& color) {
+    unsigned char* px8 = pixels + (size_t(l) * nCol + c) * 3;
+    px8[0] = (unsigned char)(glm::clamp(color.r, 0.0f, 1.0f) * 255.0f);
+    px8[1] = (unsigned char)(glm::clamp(color.g, 0.0f, 1.0f) * 255.0f);
+    px8[2] = (unsigned char)(glm::clamp(color.b, 0.0f, 1.0f) * 255.0f);
+}
+
+// true: raios primarios em pacotes de 4 (SSE). false: um raio por vez ("--nopackets", para comparar).
+bool g_usePackets = true;
+
 void renderTiles(
     const Tile& tile,
     int nCol, int nLin,
@@ -149,55 +199,54 @@ void renderTiles(
     float Dx = wJanela / nCol;
     float Dy = hJanela / nLin;
 
-    for (int l = tile.y; l < tile.y + tile.h; ++l) {
+    auto makeRay = [&](int l, int c) {
         float y = hJanela / 2.0f - Dy / 2.0f - l * Dy;
-        for (int c = tile.x; c < tile.x + tile.w; ++c) {
-            float x = -wJanela / 2 + Dx / 2.0f + c * Dx;
-            float px = x / (wJanela / 2.0f);
-            float py = y / (hJanela / 2.0f);
+        float x = -wJanela / 2 + Dx / 2.0f + c * Dx;
+        float px = x / (wJanela / 2.0f);
+        float py = y / (hJanela / 2.0f);
+        return camera.generateRay(px, py);
+    };
 
-            Ray ray = camera.generateRay(px, py);
+    if (!g_usePackets) {
+        for (int l = tile.y; l < tile.y + tile.h; ++l) {
+            for (int c = tile.x; c < tile.x + tile.w; ++c) {
+                Ray ray = makeRay(l, c);
+                SceneHit sceneHit;
+                scene.intersectClosest(ray, sceneHit);
+                writePixel(pixels, nCol, l, c, shadeHit(ray, sceneHit, scene, lights, I_A));
+            }
+        }
+        return;
+    }
 
-            glm::vec3 color = I_A;
+    // Blocos de 2x2 pixels: raios vizinhos percorrem quase os mesmos nos da BVH,
+    // entao testar os 4 juntos com SSE divide o custo da travessia entre eles.
+    const int yEnd = tile.y + tile.h;
+    const int xEnd = tile.x + tile.w;
+    for (int l = tile.y; l < yEnd; l += 2) {
+        for (int c = tile.x; c < xEnd; c += 2) {
+            const int laneL[4] = { l, l, l + 1, l + 1 };
+            const int laneC[4] = { c, c + 1, c, c + 1 };
 
-            SceneHit sceneHit;
-            scene.intersectClosest(ray, sceneHit);
-            const ObjectCache* hitItem = sceneHit.item;
-            const float t_min = sceneHit.t;
-            const HitRecord& bestMeshHit = sceneHit.meshHit;
-
-            if (hitItem) {
-                const Object* hitObject = hitItem->ptr;
-                // ray.direction ja e normalizada no construtor do Ray
-                glm::vec3 viewDir = glm::vec3(ray.direction);
-                glm::vec3 Pi_world = glm::vec3(ray.origin.position) + t_min * viewDir;
-                glm::vec3 Pi_local = hitObject->isIdentity
-                    ? Pi_world
-                    : glm::vec3(hitObject->invModel * glm::vec4(Pi_world, 1.0f));
-                glm::vec3 n_world;
-
-                // Material local ao pixel (antes era escrito no objeto, compartilhado entre threads)
-                Material mat{ hitObject->K_ambient, hitObject->K_diffuse, hitObject->K_specular, hitObject->shininess };
-                const Mesh* hitMesh = nullptr;
-
-                if (hitItem->isMesh) {
-                    hitMesh = static_cast<const Mesh*>(hitObject);
-                    n_world = hitMesh->getNormalFromHit(bestMeshHit, Pi_local);
-                    if (const Triangle* tri = bestMeshHit.hitTriangle) {
-                        mat = { tri->K_ambient, tri->K_diffuse, tri->K_specular, tri->shininess };
-                    }
+            int mask = 0;
+            // raios fora do tile ficam como copia do raio 0 e sao desligados pela mascara
+            const Ray r0 = makeRay(l, c);
+            Ray rays[4] = { r0, r0, r0, r0 };
+            for (int k = 0; k < 4; ++k) {
+                if (laneL[k] < yEnd && laneC[k] < xEnd) {
+                    if (k > 0) rays[k] = makeRay(laneL[k], laneC[k]);
+                    mask |= 1 << k;
                 }
-                else {
-                    n_world = hitObject->getNormal(Pi_local, viewDir);
-                }
-
-                color = shade(Pi_world, n_world, ray, lights, I_A, *hitObject, hitMesh, mat, scene, bestMeshHit);
             }
 
-            unsigned char* px8 = pixels + (size_t(l) * nCol + c) * 3;
-            px8[0] = (unsigned char)(glm::clamp(color.r, 0.0f, 1.0f) * 255.0f);
-            px8[1] = (unsigned char)(glm::clamp(color.g, 0.0f, 1.0f) * 255.0f);
-            px8[2] = (unsigned char)(glm::clamp(color.b, 0.0f, 1.0f) * 255.0f);
+            SceneHit hits[4];
+            scene.intersectClosest4(rays, mask, hits);
+
+            for (int k = 0; k < 4; ++k) {
+                if (mask & (1 << k)) {
+                    writePixel(pixels, nCol, laneL[k], laneC[k], shadeHit(rays[k], hits[k], scene, lights, I_A));
+                }
+            }
         }
     }
 }
@@ -226,6 +275,9 @@ int main(int argc, char** argv)
     // "--lightcut <x>": contribuicao minima de uma luz para traçar o raio de sombra (0 = sem corte)
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--lightcut") == 0) g_lightContributionCutoff = (float)std::atof(argv[i + 1]);
+    // "--nopackets": raios primarios um por vez (sem SSE), para comparar
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--nopackets") == 0) g_usePackets = false;
     // "--maxtex <n>": lado maximo das texturas em pixels (0 = tamanho original do arquivo)
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--maxtex") == 0) Mesh::maxTextureSize = std::atoi(argv[i + 1]);

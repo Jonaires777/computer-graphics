@@ -1,4 +1,5 @@
 #include "model/SceneBVH.h"
+#include <algorithm>
 
 void SceneBVH::build(const std::vector<ObjectCache>& objects) {
     std::vector<ObjectCache> finite;
@@ -90,6 +91,84 @@ bool SceneBVH::intersectClosest(const Ray& ray, SceneHit& hit) const {
         else if (hitB) stack[sp++] = { node.left + 1, tB };
     }
     return hit.item != nullptr;
+}
+
+void SceneBVH::intersectClosest4(const Ray rays[4], int laneMask, SceneHit hits[4]) const {
+    if (laneMask == 0) return;
+
+    for (const auto& p : planes)
+        for (int l = 0; l < 4; ++l)
+            if (laneMask & (1 << l)) testClosest(p, rays[l], hits[l]);
+    if (nodes.empty()) return;
+
+    const RayPacket4 packet(rays);
+    alignas(16) float tBest[4];
+    // raios inativos ficam com tBest = -1: nenhuma caixa ou triangulo passa no teste para eles
+    for (int l = 0; l < 4; ++l) tBest[l] = (laneMask & (1 << l)) ? hits[l].t : -1.0f;
+
+    struct Entry { int node; int mask; };
+    Entry stack[BVH_STACK_SIZE];
+    int sp = 0;
+
+    __m128 tn;
+    int rootMask = intersectBox4(nodes[0].box, packet, _mm_load_ps(tBest), tn) & laneMask;
+    if (rootMask) stack[sp++] = { 0, rootMask };
+
+    while (sp > 0) {
+        const Entry e = stack[--sp];
+        const BVHNode& node = nodes[e.node];
+
+        if (node.count > 0) {
+            for (int i = node.left; i < node.left + node.count; ++i) {
+                const ObjectCache& item = items[i];
+                int m = e.mask;
+                // com 1 objeto na folha a caixa do no e a do proprio objeto (ja testada)
+                if (node.count > 1) m &= intersectBox4(item.box, packet, _mm_load_ps(tBest), tn);
+                if (!m) continue;
+
+                const bool packetMesh = item.isMesh && item.ptr->isIdentity;
+                if (packetMesh) {
+                    HitRecord meshHits[4];
+                    int hm = static_cast<const Mesh*>(item.ptr)->intersectPacket(packet, m, tBest, meshHits);
+                    for (int l = 0; l < 4; ++l) {
+                        if (hm & (1 << l)) {
+                            hits[l].t = meshHits[l].t;
+                            hits[l].item = &item;
+                            hits[l].meshHit = meshHits[l];
+                        }
+                    }
+                }
+                else {
+                    // objetos analiticos e malhas com transformacao: caminho escalar, raio a raio
+                    for (int l = 0; l < 4; ++l) {
+                        if (m & (1 << l)) {
+                            testClosest(item, rays[l], hits[l]);
+                            tBest[l] = hits[l].t;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        const __m128 best = _mm_load_ps(tBest);
+        __m128 tnA, tnB;
+        const int mA = intersectBox4(nodes[node.left].box, packet, best, tnA) & e.mask;
+        const int mB = intersectBox4(nodes[node.left + 1].box, packet, best, tnB) & e.mask;
+        if (mA && mB) {
+            alignas(16) float a[4], b[4];
+            _mm_store_ps(a, tnA); _mm_store_ps(b, tnB);
+            float minA = FLT_MAX, minB = FLT_MAX;
+            for (int l = 0; l < 4; ++l) {
+                if (mA & (1 << l)) minA = std::min(minA, a[l]);
+                if (mB & (1 << l)) minB = std::min(minB, b[l]);
+            }
+            if (minA <= minB) { stack[sp++] = { node.left + 1, mB }; stack[sp++] = { node.left, mA }; }
+            else              { stack[sp++] = { node.left, mA };     stack[sp++] = { node.left + 1, mB }; }
+        }
+        else if (mA) stack[sp++] = { node.left, mA };
+        else if (mB) stack[sp++] = { node.left + 1, mB };
+    }
 }
 
 bool SceneBVH::occluded(const Ray& ray, float maxDist, const Object* ignore) const {

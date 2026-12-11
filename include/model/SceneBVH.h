@@ -5,6 +5,7 @@
 #include "model/ObjectCache.h"
 #include "model/Objects/Mesh.h"
 #include "model/Ray.h"
+#include "model/RayPacket.h"
 
 // Resultado do raio mais proximo na cena
 struct SceneHit {
@@ -22,6 +23,10 @@ public:
 
     // Acerto mais proximo (raios primarios / picking)
     bool intersectClosest(const Ray& ray, SceneHit& hit) const;
+
+    // Mesmo que intersectClosest, para 4 raios de uma vez (pacote SSE).
+    // laneMask: raios validos (bit i = rays[i]). Resultado de cada raio em hits[i].
+    void intersectClosest4(const Ray rays[4], int laneMask, SceneHit hits[4]) const;
 
     // Raio de sombra: true se algum objeto (exceto 'ignore') bloqueia antes de maxDist
     bool occluded(const Ray& ray, float maxDist, const Object* ignore) const;
