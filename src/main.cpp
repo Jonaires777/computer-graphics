@@ -45,6 +45,10 @@ using namespace Operations;
 // Depois de SETTLE_SECONDS sem movimento, renderiza uma vez em resolucao cheia.
 #define LOW_RES_DIVISOR 2
 #define SETTLE_SECONDS 0.15
+// Refinamento progressivo: a imagem em resolucao cheia (ao parar, ou depois de um clique) e
+// calculada em PROGRESSIVE_PASSES quadros, 1/N dos blocos por quadro, para nenhum quadro passar
+// do tempo do monitor. A tela mostra a imagem anterior ate a nova ficar completa. 1 = desligado.
+#define PROGRESSIVE_PASSES 3
 
 // Velocidade da camera em unidades (metros) por SEGUNDO, independente do FPS
 #define MOVE_SPEED 3.0f
@@ -1711,6 +1715,14 @@ int main(int argc, char** argv)
     double prevFrameTime = glfwGetTime();
     double lastInteractionTime = -1e9; // ultimo instante com teclado/mouse movendo a camera
     bool lastRenderLowRes = false;     // a imagem na tela esta em baixa resolucao?
+    int progressivePass = -1;          // proxima passada do refinamento progressivo (-1 = nenhum em andamento)
+    // "--progressive": o benchmark tambem usa o refinamento progressivo (mede o custo de cada passada)
+    bool benchProgressive = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--progressive") == 0) benchProgressive = true;
+    const bool useProgressive = PROGRESSIVE_PASSES > 1 && (!benchMode || benchProgressive);
+    double benchPassMax = 0.0, benchPassSum = 0.0;
+    int benchPasses = 0;
     int lastRenderW = MAX_WIDHT, lastRenderH = MAX_HEIGHT;
 
     while (!glfwWindowShouldClose(window))
@@ -1737,7 +1749,8 @@ int main(int argc, char** argv)
 
         bool wantLowRes = benchMode ? benchLowRes : (now - lastInteractionTime) < SETTLE_SECONDS;
         // Parou de mexer e a imagem na tela ainda e a de baixa resolucao: refaz em resolucao cheia
-        if (!wantLowRes && lastRenderLowRes) cameraDirty = true;
+        // (se o refinamento progressivo ja esta montando essa imagem, nao recomeca)
+        if (!wantLowRes && lastRenderLowRes && progressivePass < 0) cameraDirty = true;
 
         if (triggerPick) {
             Object* clicked = pickObject(camera, scene);
@@ -1784,18 +1797,34 @@ int main(int argc, char** argv)
             triggerPick = false;
         }
 
-        if (benchMode) {
+        // no benchmark progressivo, so gira a camera depois que a imagem anterior ficou completa
+        if (benchMode && progressivePass < 0) {
             camera.rotate(glm::two_pi<float>() / BENCH_FRAMES, 0.0f);
             cameraDirty = true;
         }
 
+        // Decide o que renderizar neste quadro:
+        //   imagem inteira de uma vez (baixa resolucao, ou progressivo desligado), ou
+        //   a proxima passada do refinamento progressivo (resolucao cheia, 1/N dos blocos)
+        bool renderNow = false;
         if (cameraDirty) {
             cameraDirty = false;
+            if (useProgressive && !wantLowRes) {
+                progressivePass = 0; // (re)comeca a montar a imagem em resolucao cheia
+            }
+            else {
+                progressivePass = -1; // voltou a se mexer: cancela o refinamento
+                renderNow = true;
+            }
+        }
+        const bool doPass = progressivePass >= 0;
+
+        if (renderNow || doPass) {
             auto renderStart = std::chrono::high_resolution_clock::now();
 
             float wJanela = 0.6f;
             float hJanela = 0.6f;
-            int divisor = wantLowRes ? LOW_RES_DIVISOR : 1;
+            int divisor = (renderNow && wantLowRes) ? LOW_RES_DIVISOR : 1;
             int nCol = MAX_WIDHT / divisor, nLin = MAX_HEIGHT / divisor;
 
             int tileSize = 32;
@@ -1807,9 +1836,31 @@ int main(int argc, char** argv)
                 }
             }
 
+            if (doPass) {
+                // blocos intercalados (i % N == passada): cada passada pega pedacos de toda a tela,
+                // entao o custo fica parecido entre elas
+                std::vector<Tile> passTiles;
+                for (size_t i = progressivePass; i < tiles.size(); i += PROGRESSIVE_PASSES)
+                    passTiles.push_back(tiles[i]);
+                tiles.swap(passTiles);
+            }
+
             renderPool.parallelFor((int)tiles.size(), [&](int index) {
                 renderTiles(tiles[index], nCol, nLin, wJanela, hJanela, camera, scene, lights, I_A, pixelBuffer.data());
             });
+
+            // passada intermediaria: a imagem ainda esta incompleta, a tela continua com a anterior
+            const bool imageDone = !doPass || progressivePass == PROGRESSIVE_PASSES - 1;
+            progressivePass = (doPass && !imageDone) ? progressivePass + 1 : -1;
+
+            if (!imageDone) {
+                const double passMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - renderStart).count();
+                statRenders++;
+                statRenderMsSum += passMs;
+                statRenderMsMax = std::max(statRenderMsMax, passMs);
+                if (benchMode) { benchPassSum += passMs; benchPassMax = std::max(benchPassMax, passMs); benchPasses++; }
+            }
+            else {
 
             glBindTexture(GL_TEXTURE_2D, tex);
             if (nCol != texW || nLin != texH) {
@@ -1821,15 +1872,17 @@ int main(int argc, char** argv)
             else {
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, nCol, nLin, GL_RGB, GL_UNSIGNED_BYTE, pixelBuffer.data());
             }
-            lastRenderLowRes = wantLowRes;
+            lastRenderLowRes = divisor != 1;
             lastRenderW = nCol;
             lastRenderH = nLin;
 
-            // tempo do render + envio da imagem para a GPU (sem a espera do VSync)
+            // tempo do render + envio da imagem para a GPU (sem a espera do VSync); no progressivo,
+            // so o da ultima passada (cada passada conta como um render nas estatisticas)
             const double renderMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - renderStart).count();
             statRenders++;
             statRenderMsSum += renderMs;
             statRenderMsMax = std::max(statRenderMsMax, renderMs);
+            if (benchMode && doPass) { benchPassSum += renderMs; benchPassMax = std::max(benchPassMax, renderMs); benchPasses++; }
 
             if (benchMode) {
                 double ms = renderMs;
@@ -1846,12 +1899,19 @@ int main(int argc, char** argv)
                     }
                 }
                 if (++benchCount == BENCH_FRAMES) {
-                    printf("BENCH %dx%d | %d quadros | media %.2f ms | min %.2f ms | max %.2f ms | ~%.1f FPS de render\n",
-                        nCol, nLin, BENCH_FRAMES, benchTotalMs / BENCH_FRAMES, benchMinMs, benchMaxMs, 1000.0 * BENCH_FRAMES / benchTotalMs);
+                    if (benchPasses > 0) {
+                        printf("BENCH PROGRESSIVO %dx%d | %d imagens em %d passadas | passada media %.2f ms | max %.2f ms\n",
+                            nCol, nLin, BENCH_FRAMES, benchPasses, benchPassSum / benchPasses, benchPassMax);
+                    }
+                    else {
+                        printf("BENCH %dx%d | %d quadros | media %.2f ms | min %.2f ms | max %.2f ms | ~%.1f FPS de render\n",
+                            nCol, nLin, BENCH_FRAMES, benchTotalMs / BENCH_FRAMES, benchMinMs, benchMaxMs, 1000.0 * BENCH_FRAMES / benchTotalMs);
+                    }
                     fflush(stdout);
                     glfwSetWindowShouldClose(window, GLFW_TRUE);
                 }
             }
+            } // imageDone
         }
 
         glViewport(0, 0, 500, 500);
