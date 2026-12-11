@@ -31,6 +31,10 @@ public:
     // Raio de sombra: true se algum objeto (exceto 'ignore') bloqueia antes de maxDist
     bool occluded(const Ray& ray, float maxDist, const Object* ignore) const;
 
+    // Mesmo que occluded, para 4 raios de sombra de uma vez (pacote SSE), cada um com seu
+    // maxDist e seu objeto ignorado. Retorna a mascara dos raios (dentre laneMask) bloqueados.
+    int occluded4(const Ray rays[4], int laneMask, const float maxDist[4], const Object* const ignore[4]) const;
+
 private:
     std::vector<ObjectCache> items;  // na ordem das folhas da BVH
     std::vector<ObjectCache> planes;

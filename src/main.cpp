@@ -136,16 +136,12 @@ static void mouse_button_callback(GLFWwindow* window, int button, int action, in
     }
 }
 
-// Cor de um pixel a partir do raio primario e do que ele atingiu.
-static glm::vec3 shadeHit(
-    const Ray& ray,
-    const SceneHit& sceneHit,
-    const SceneBVH& scene,
-    const std::vector<Light*>& lights,
-    const glm::vec3& I_A
-) {
+// Prepara o sombreamento de um pixel a partir do raio primario e do que ele atingiu.
+// Retorna false se o raio nao atingiu nada (o pixel fica com a cor ambiente I_A).
+static bool prepareShade(const Ray& ray, const SceneHit& sceneHit, ShadeInput& out) {
     const ObjectCache* hitItem = sceneHit.item;
-    if (!hitItem) return I_A;
+    out.valid = false;
+    if (!hitItem) return false;
 
     const float t_min = sceneHit.t;
     const HitRecord& bestMeshHit = sceneHit.meshHit;
@@ -173,7 +169,28 @@ static glm::vec3 shadeHit(
         n_world = hitObject->getNormal(Pi_local, viewDir);
     }
 
-    return shade(Pi_world, n_world, ray, lights, I_A, *hitObject, hitMesh, mat, scene, bestMeshHit);
+    out.valid = true;
+    out.Pi = Pi_world;
+    out.n = n_world;
+    out.D = viewDir;
+    out.hitObject = hitObject;
+    out.hitMesh = hitMesh;
+    out.mat = mat;
+    out.mainHit = bestMeshHit;
+    return true;
+}
+
+// Cor de um pixel, um raio por vez (caminho escalar, "--nopackets").
+static glm::vec3 shadeHit(
+    const Ray& ray,
+    const SceneHit& sceneHit,
+    const SceneBVH& scene,
+    const std::vector<Light*>& lights,
+    const glm::vec3& I_A
+) {
+    ShadeInput in;
+    if (!prepareShade(ray, sceneHit, in)) return I_A;
+    return shade(in.Pi, in.n, ray, lights, I_A, *in.hitObject, in.hitMesh, in.mat, scene, in.mainHit);
 }
 
 static void writePixel(unsigned char* pixels, int nCol, int l, int c, const glm::vec3& color) {
@@ -242,10 +259,16 @@ void renderTiles(
             SceneHit hits[4];
             scene.intersectClosest4(rays, mask, hits);
 
+            // sombreamento dos 4 pixels juntos: os raios de sombra tambem vao em pacote
+            ShadeInput in[4];
+            glm::vec3 colors[4] = { I_A, I_A, I_A, I_A };
             for (int k = 0; k < 4; ++k) {
-                if (mask & (1 << k)) {
-                    writePixel(pixels, nCol, laneL[k], laneC[k], shadeHit(rays[k], hits[k], scene, lights, I_A));
-                }
+                if (mask & (1 << k)) prepareShade(rays[k], hits[k], in[k]);
+            }
+            shade4(in, lights, I_A, scene, colors);
+
+            for (int k = 0; k < 4; ++k) {
+                if (mask & (1 << k)) writePixel(pixels, nCol, laneL[k], laneC[k], colors[k]);
             }
         }
     }

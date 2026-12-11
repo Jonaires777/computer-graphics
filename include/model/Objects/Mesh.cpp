@@ -275,6 +275,41 @@ int Mesh::intersectPacket(const RayPacket4& packet, int laneMask, float tBest[4]
     return hitMask;
 }
 
+int Mesh::occludedPacket(const RayPacket4& packet, int laneMask, __m128 maxDist) const {
+    if (bvh.empty() || laneMask == 0) return 0;
+
+    struct Entry { int node; int mask; };
+    Entry stack[BVH_STACK_SIZE];
+    int sp = 0;
+    stack[sp++] = { 0, laneMask };
+
+    int blocked = 0; // raios ja resolvidos (bloqueados): nao precisam de mais testes
+    while (sp > 0) {
+        const Entry e = stack[--sp];
+        const int active = e.mask & ~blocked;
+        if (!active) continue;
+        const BVHNode& node = bvh[e.node];
+
+        if (node.count > 0) {
+            for (int i = node.left; i < node.left + node.count; ++i) {
+                const Triangle& tri = triangles[i];
+                __m128 t, u, v;
+                // mesmo criterio de intersectAny: 0.001 < t < maxDist
+                blocked |= intersectTriangle4(glm::vec3(tri.v0.position), tri.e1, tri.e2, packet, maxDist, t, u, v) & active;
+                if ((laneMask & ~blocked) == 0) return blocked;
+            }
+            continue;
+        }
+
+        __m128 tn;
+        const int mA = intersectBox4(bvh[node.left].box, packet, maxDist, tn) & active;
+        const int mB = intersectBox4(bvh[node.left + 1].box, packet, maxDist, tn) & active;
+        if (mA) stack[sp++] = { node.left, mA };
+        if (mB) stack[sp++] = { node.left + 1, mB };
+    }
+    return blocked;
+}
+
 glm::vec3 Mesh::getNormalFromHit(const HitRecord& hit, const glm::vec3& Pi) const {
     if (!hit.hitTriangle) return glm::vec3(0.0f);
 

@@ -23,6 +23,29 @@ struct Material {
 // desse valor. 0 = so descarta contribuicao exatamente zero (sem perda nenhuma).
 extern float g_lightContributionCutoff;
 
+// Tudo que o sombreamento precisa saber de um pixel (versao em pacote, shade4).
+struct ShadeInput {
+    bool valid = false;               // false: pixel sem acerto (ou fora do tile)
+    glm::vec3 Pi;                     // ponto atingido (mundo)
+    glm::vec3 n;                      // normal (mundo)
+    glm::vec3 D;                      // direcao do raio primario (normalizada)
+    const Object* hitObject = nullptr;
+    const Mesh* hitMesh = nullptr;    // != nullptr quando hitObject e uma Mesh
+    Material mat;
+    HitRecord mainHit;
+};
+
+// Mesmo resultado que chamar shade() em cada um dos 4 pixels, mas os raios de sombra dos
+// pixels que precisam de teste para a mesma luz sao tracados juntos (pacote SSE).
+// out[i] so e escrito para in[i].valid.
+void shade4(
+    const ShadeInput in[4],
+    const std::vector<Light*>& lights,
+    const glm::vec3& I_A,
+    const SceneBVH& scene,
+    glm::vec3 out[4]
+);
+
 glm::vec3 shade(
     const glm::vec3& Pi,
     const glm::vec3& n,

@@ -9,6 +9,84 @@
 
 float g_lightContributionCutoff = 0.5f / 255.0f; // menos de meio nivel de cor (de 255) por luz
 
+void shade4(
+    const ShadeInput in[4],
+    const std::vector<Light*>& lights,
+    const glm::vec3& I_A,
+    const SceneBVH& scene,
+    glm::vec3 out[4]
+) {
+    using namespace Operations;
+
+    int validMask = 0;
+    glm::vec3 v[4], Kd_atual[4], I_total[4];
+    for (int k = 0; k < 4; ++k) {
+        if (!in[k].valid) continue;
+        validMask |= 1 << k;
+        v[k] = -in[k].D;
+        Kd_atual[k] = in[k].mat.Kd;
+        if (in[k].hitMesh && in[k].hitMesh->hasTexture) {
+            Kd_atual[k] = in[k].hitMesh->getDiffuseColor(in[k].mainHit);
+        }
+        I_total[k] = in[k].mat.Ka * Kd_atual[k] * I_A;
+    }
+
+    for (const Light* light : lights) {
+        if (light->intensity == glm::vec3(0.0f))
+            continue;
+
+        // 1) contribuicao de cada pixel (mesmas contas de shade())
+        int needShadow = 0;
+        glm::vec3 contribution[4];
+        float dist[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        glm::vec3 l[4];
+        for (int k = 0; k < 4; ++k) {
+            if (!(validMask & (1 << k))) continue;
+            const glm::vec3& n = in[k].n;
+            float attenuation;
+            if (!light->illuminate(in[k].Pi, l[k], dist[k], attenuation))
+                continue;
+
+            glm::vec3 r = glm::normalize(2.0f * glm::dot(n, l[k]) * n - l[k]);
+            glm::vec3 I_diff = compMul(light->intensity, Kd_atual[k]) * glm::max(0.0f, glm::dot(l[k], n));
+            glm::vec3 I_spec = compMul(light->intensity, in[k].mat.Ks) * std::pow(glm::max(0.0f, glm::dot(v[k], r)), in[k].mat.shininess);
+
+            contribution[k] = attenuation * (I_diff + I_spec);
+            float strongest = glm::max(contribution[k].r, glm::max(contribution[k].g, contribution[k].b));
+            if (strongest <= g_lightContributionCutoff)
+                continue;
+            needShadow |= 1 << k;
+        }
+        if (!needShadow) continue;
+
+        // 2) raios de sombra dos pixels que precisam, juntos num pacote
+        int first = 0;
+        while (!(needShadow & (1 << first))) ++first;
+        auto makeShadowRay = [&](int k) {
+            glm::vec3 shadow_origin = in[k].Pi + 1e-4f * in[k].n;
+            return Ray(Point(shadow_origin.x, shadow_origin.y, shadow_origin.z, 1.0f), glm::vec4(l[k], 0.0f));
+        };
+        const Ray r0 = makeShadowRay(first);
+        Ray shadowRays[4] = { r0, r0, r0, r0 }; // raios inativos: copia, desligados pela mascara
+        const Object* ignore[4] = { nullptr, nullptr, nullptr, nullptr };
+        for (int k = 0; k < 4; ++k) {
+            if (!(needShadow & (1 << k))) continue;
+            if (k != first) shadowRays[k] = makeShadowRay(k);
+            ignore[k] = in[k].hitObject;
+        }
+        const int blocked = scene.occluded4(shadowRays, needShadow, dist, ignore);
+
+        // 3) soma a luz nos pixels que nao estao na sombra
+        for (int k = 0; k < 4; ++k) {
+            if ((needShadow & ~blocked) & (1 << k)) I_total[k] += contribution[k];
+        }
+    }
+
+    for (int k = 0; k < 4; ++k) {
+        if (validMask & (1 << k)) out[k] = glm::clamp(I_total[k], glm::vec3(0), glm::vec3(1));
+    }
+}
+
 glm::vec3 shade(
     const glm::vec3& Pi,
     const glm::vec3& n,

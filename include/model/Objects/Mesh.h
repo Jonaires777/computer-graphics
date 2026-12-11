@@ -58,6 +58,11 @@ public:
     // Retorna a mascara desses raios.
     int intersectPacket(const RayPacket4& packet, int laneMask, float tBest[4], HitRecord hits[4]) const;
 
+    // Versao em pacote de intersectAny (raios de sombra). SO para malhas com isIdentity.
+    // Retorna a mascara dos raios (dentre laneMask) bloqueados por algum triangulo com
+    // 0.001 < t < maxDist do proprio raio.
+    int occludedPacket(const RayPacket4& packet, int laneMask, __m128 maxDist) const;
+
     void loadTexture(const std::string& path);
 
     void loadFromObj(const std::string& path);

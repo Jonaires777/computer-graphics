@@ -171,6 +171,64 @@ void SceneBVH::intersectClosest4(const Ray rays[4], int laneMask, SceneHit hits[
     }
 }
 
+int SceneBVH::occluded4(const Ray rays[4], int laneMask, const float maxDist[4], const Object* const ignore[4]) const {
+    if (laneMask == 0) return 0;
+
+    int blocked = 0;
+    for (const auto& p : planes)
+        for (int l = 0; l < 4; ++l)
+            if ((laneMask & ~blocked & (1 << l)) && p.ptr != ignore[l] && blocks(p, rays[l], maxDist[l]))
+                blocked |= 1 << l;
+    if (nodes.empty() || (laneMask & ~blocked) == 0) return blocked;
+
+    const RayPacket4 packet(rays);
+    const __m128 dist = _mm_loadu_ps(maxDist);
+
+    int stack[BVH_STACK_SIZE];
+    int masks[BVH_STACK_SIZE];
+    int sp = 0;
+
+    __m128 tn;
+    int rootMask = intersectBox4(nodes[0].box, packet, dist, tn) & laneMask & ~blocked;
+    if (rootMask) { stack[sp] = 0; masks[sp] = rootMask; ++sp; }
+
+    while (sp > 0) {
+        --sp;
+        const int active = masks[sp] & ~blocked;
+        if (!active) continue;
+        const BVHNode& node = nodes[stack[sp]];
+
+        if (node.count > 0) {
+            for (int i = node.left; i < node.left + node.count; ++i) {
+                const ObjectCache& item = items[i];
+                int m = active & ~blocked;
+                // o objeto nao sombreia a si mesmo (cada raio tem o seu objeto de origem)
+                for (int l = 0; l < 4; ++l)
+                    if (item.ptr == ignore[l]) m &= ~(1 << l);
+                if (m && node.count > 1) m &= intersectBox4(item.box, packet, dist, tn);
+                if (!m) continue;
+
+                if (item.isMesh && item.ptr->isIdentity) {
+                    blocked |= static_cast<const Mesh*>(item.ptr)->occludedPacket(packet, m, dist);
+                }
+                else {
+                    // objetos analiticos e malhas com transformacao: caminho escalar, raio a raio
+                    for (int l = 0; l < 4; ++l)
+                        if ((m & (1 << l)) && blocks(item, rays[l], maxDist[l])) blocked |= 1 << l;
+                }
+                if ((laneMask & ~blocked) == 0) return blocked;
+            }
+            continue;
+        }
+
+        const int mA = intersectBox4(nodes[node.left].box, packet, dist, tn) & active;
+        const int mB = intersectBox4(nodes[node.left + 1].box, packet, dist, tn) & active;
+        if (mA) { stack[sp] = node.left; masks[sp] = mA; ++sp; }
+        if (mB) { stack[sp] = node.left + 1; masks[sp] = mB; ++sp; }
+    }
+    return blocked;
+}
+
 bool SceneBVH::occluded(const Ray& ray, float maxDist, const Object* ignore) const {
     for (const auto& p : planes) {
         if (p.ptr != ignore && blocks(p, ray, maxDist)) return true;
