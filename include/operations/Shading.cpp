@@ -9,18 +9,29 @@
 
 float g_lightContributionCutoff = 0.5f / 255.0f; // menos de meio nivel de cor (de 255) por luz
 
-void shade4(
-    const ShadeInput in[4],
+namespace {
+
+inline int occludedN(const SceneBVH& scene, const Ray (&rays)[4], int mask, const float (&dist)[4], const Object* const (&ignore)[4]) {
+    return scene.occluded4(rays, mask, dist, ignore);
+}
+inline int occludedN(const SceneBVH& scene, const Ray (&rays)[8], int mask, const float (&dist)[8], const Object* const (&ignore)[8]) {
+    return scene.occluded8(rays, mask, dist, ignore);
+}
+
+// Sombreamento de N pixels juntos (N = 4: pacote SSE; N = 8: kernel AVX)
+template <int N>
+void shadePacket(
+    const ShadeInput* in,
     const std::vector<Light*>& lights,
     const glm::vec3& I_A,
     const SceneBVH& scene,
-    glm::vec3 out[4]
+    glm::vec3* out
 ) {
     using namespace Operations;
 
     int validMask = 0;
-    glm::vec3 v[4], Kd_atual[4], I_total[4];
-    for (int k = 0; k < 4; ++k) {
+    glm::vec3 v[N], Kd_atual[N], I_total[N];
+    for (int k = 0; k < N; ++k) {
         if (!in[k].valid) continue;
         validMask |= 1 << k;
         v[k] = -in[k].D;
@@ -37,10 +48,10 @@ void shade4(
 
         // 1) contribuicao de cada pixel (mesmas contas de shade())
         int needShadow = 0;
-        glm::vec3 contribution[4];
-        float dist[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        glm::vec3 l[4];
-        for (int k = 0; k < 4; ++k) {
+        glm::vec3 contribution[N];
+        float dist[N] = {};
+        glm::vec3 l[N];
+        for (int k = 0; k < N; ++k) {
             if (!(validMask & (1 << k))) continue;
             const glm::vec3& n = in[k].n;
             float attenuation;
@@ -67,24 +78,37 @@ void shade4(
             return Ray(Point(shadow_origin.x, shadow_origin.y, shadow_origin.z, 1.0f), glm::vec4(l[k], 0.0f));
         };
         const Ray r0 = makeShadowRay(first);
-        Ray shadowRays[4] = { r0, r0, r0, r0 }; // raios inativos: copia, desligados pela mascara
-        const Object* ignore[4] = { nullptr, nullptr, nullptr, nullptr };
-        for (int k = 0; k < 4; ++k) {
+        Ray shadowRays[N];
+        const Object* ignore[N] = {};
+        for (int k = 0; k < N; ++k) {
+            shadowRays[k] = r0; // raios inativos: copia, desligados pela mascara
             if (!(needShadow & (1 << k))) continue;
             if (k != first) shadowRays[k] = makeShadowRay(k);
             ignore[k] = in[k].hitObject;
         }
-        const int blocked = scene.occluded4(shadowRays, needShadow, dist, ignore);
+        const int blocked = occludedN(scene, shadowRays, needShadow, dist, ignore);
 
         // 3) soma a luz nos pixels que nao estao na sombra
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < N; ++k) {
             if ((needShadow & ~blocked) & (1 << k)) I_total[k] += contribution[k];
         }
     }
 
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < N; ++k) {
         if (validMask & (1 << k)) out[k] = glm::clamp(I_total[k], glm::vec3(0), glm::vec3(1));
     }
+}
+
+} // namespace
+
+void shade4(const ShadeInput in[4], const std::vector<Light*>& lights, const glm::vec3& I_A,
+            const SceneBVH& scene, glm::vec3 out[4]) {
+    shadePacket<4>(in, lights, I_A, scene, out);
+}
+
+void shade8(const ShadeInput in[8], const std::vector<Light*>& lights, const glm::vec3& I_A,
+            const SceneBVH& scene, glm::vec3 out[8]) {
+    shadePacket<8>(in, lights, I_A, scene, out);
 }
 
 glm::vec3 shade(

@@ -19,6 +19,53 @@ void SceneBVH::build(const std::vector<ObjectCache>& objects) {
     items.clear();
     items.reserve(finite.size());
     for (int idx : order) items.push_back(finite[idx]);
+
+    // --- Copias planas para o kernel AVX ---
+    auto toKNode = [](const BVHNode& n) {
+        KNode k;
+        k.bmin[0] = n.box.min.x; k.bmin[1] = n.box.min.y; k.bmin[2] = n.box.min.z;
+        k.bmax[0] = n.box.max.x; k.bmax[1] = n.box.max.y; k.bmax[2] = n.box.max.z;
+        k.left = n.left;
+        k.count = n.count;
+        return k;
+    };
+
+    kNodes.clear(); kItems.clear(); kMeshNodes.clear(); kTris.clear(); kTriPtrs.clear();
+    for (const auto& n : nodes) kNodes.push_back(toKNode(n));
+
+    for (const auto& o : items) {
+        KItem it;
+        it.bmin[0] = o.box.min.x; it.bmin[1] = o.box.min.y; it.bmin[2] = o.box.min.z;
+        it.bmax[0] = o.box.max.x; it.bmax[1] = o.box.max.y; it.bmax[2] = o.box.max.z;
+        it.ptr = o.ptr;
+        it.kind = KITEM_SCALAR;
+        it.meshNode0 = 0;
+        it.triBase = 0;
+
+        const Mesh* mesh = o.isMesh ? static_cast<const Mesh*>(o.ptr) : nullptr;
+        if (mesh && mesh->isIdentity && !mesh->bvh.empty()) {
+            it.kind = KITEM_PACKET_MESH;
+            it.meshNode0 = static_cast<int>(kMeshNodes.size());
+            it.triBase = static_cast<int>(kTris.size());
+            for (const auto& n : mesh->bvh) kMeshNodes.push_back(toKNode(n));
+            for (const auto& tri : mesh->triangles) {
+                // mesmos valores usados por Mesh::intersectPacket
+                KTri k;
+                k.v0[0] = tri.v0.position.x; k.v0[1] = tri.v0.position.y; k.v0[2] = tri.v0.position.z;
+                k.e1[0] = tri.e1.x; k.e1[1] = tri.e1.y; k.e1[2] = tri.e1.z;
+                k.e2[0] = tri.e2.x; k.e2[1] = tri.e2.y; k.e2[2] = tri.e2.z;
+                kTris.push_back(k);
+                kTriPtrs.push_back(&tri);
+            }
+        }
+        kItems.push_back(it);
+    }
+
+    kScene.nodes = kNodes.data();
+    kScene.nodeCount = static_cast<int>(kNodes.size());
+    kScene.items = kItems.data();
+    kScene.meshNodes = kMeshNodes.data();
+    kScene.tris = kTris.data();
 }
 
 namespace {
@@ -226,6 +273,98 @@ int SceneBVH::occluded4(const Ray rays[4], int laneMask, const float maxDist[4],
         if (mA) { stack[sp] = node.left; masks[sp] = mA; ++sp; }
         if (mB) { stack[sp] = node.left + 1; masks[sp] = mB; ++sp; }
     }
+    return blocked;
+}
+
+namespace {
+
+// Raios em SoA para o kernel AVX: rd[k * 8 + lane]
+void packRays8(const Ray rays[8], float* rd) {
+    for (int l = 0; l < 8; ++l) {
+        const Ray& r = rays[l];
+        rd[0 * 8 + l] = r.origin.position.x; rd[1 * 8 + l] = r.origin.position.y; rd[2 * 8 + l] = r.origin.position.z;
+        rd[3 * 8 + l] = r.direction.x;       rd[4 * 8 + l] = r.direction.y;       rd[5 * 8 + l] = r.direction.z;
+        rd[6 * 8 + l] = r.invDir.x;          rd[7 * 8 + l] = r.invDir.y;          rd[8 * 8 + l] = r.invDir.z;
+    }
+}
+
+} // namespace
+
+void SceneBVH::intersectClosest8(const Ray rays[8], int laneMask, SceneHit hits[8]) const {
+    if (laneMask == 0) return;
+
+    for (const auto& p : planes)
+        for (int l = 0; l < 8; ++l)
+            if (laneMask & (1 << l)) testClosest(p, rays[l], hits[l]);
+    if (nodes.empty()) return;
+
+    KHits8 kh;
+    for (int l = 0; l < 8; ++l) {
+        // raios inativos: t = -1, nenhuma caixa/triangulo passa no teste
+        kh.t[l] = (laneMask & (1 << l)) ? hits[l].t : -1.0f;
+        kh.item[l] = hits[l].item ? KHIT_SCALAR : KHIT_NONE;
+        kh.tri[l] = -1;
+        kh.u[l] = 0.0f;
+        kh.v[l] = 0.0f;
+    }
+
+    alignas(32) float rd[KRAY_FLOATS];
+    packRays8(rays, rd);
+
+    struct Ctx { const SceneBVH* self; const Ray* rays; SceneHit* hits; KHits8* kh; };
+    Ctx ctx{ this, rays, hits, &kh };
+    // Objetos analiticos e malhas com transformacao: mesmo teste escalar de intersectClosest4
+    KClosestFn scalarFn = [](void* c, int itemIndex, int lane) {
+        Ctx& x = *static_cast<Ctx*>(c);
+        SceneHit tmp;
+        tmp.t = x.kh->t[lane];
+        testClosest(x.self->items[itemIndex], x.rays[lane], tmp);
+        if (tmp.item) {
+            x.hits[lane] = tmp;
+            x.kh->t[lane] = tmp.t;
+            x.kh->item[lane] = KHIT_SCALAR;
+        }
+    };
+
+    avxIntersectClosest8(kScene, rd, laneMask, kh, scalarFn, &ctx);
+
+    for (int l = 0; l < 8; ++l) {
+        if (!(laneMask & (1 << l)) || kh.item[l] < 0) continue;
+        // o vencedor foi um triangulo testado no kernel
+        SceneHit& h = hits[l];
+        h.t = kh.t[l];
+        h.item = &items[kh.item[l]];
+        h.meshHit = HitRecord();
+        h.meshHit.t = kh.t[l];
+        h.meshHit.hitTriangle = kTriPtrs[kh.tri[l]];
+        h.meshHit.u = kh.u[l];
+        h.meshHit.v = kh.v[l];
+    }
+}
+
+int SceneBVH::occluded8(const Ray rays[8], int laneMask, const float maxDist[8], const Object* const ignore[8]) const {
+    if (laneMask == 0) return 0;
+
+    int blocked = 0;
+    for (const auto& p : planes)
+        for (int l = 0; l < 8; ++l)
+            if ((laneMask & ~blocked & (1 << l)) && p.ptr != ignore[l] && blocks(p, rays[l], maxDist[l]))
+                blocked |= 1 << l;
+    if (nodes.empty() || (laneMask & ~blocked) == 0) return blocked;
+
+    alignas(32) float rd[KRAY_FLOATS];
+    packRays8(rays, rd);
+    const void* ign[8];
+    for (int l = 0; l < 8; ++l) ign[l] = ignore[l];
+
+    struct Ctx { const SceneBVH* self; const Ray* rays; const float* maxDist; };
+    Ctx ctx{ this, rays, maxDist };
+    KBlocksFn scalarFn = [](void* c, int itemIndex, int lane) -> bool {
+        Ctx& x = *static_cast<Ctx*>(c);
+        return blocks(x.self->items[itemIndex], x.rays[lane], x.maxDist[lane]);
+    };
+
+    blocked |= avxOccluded8(kScene, rd, laneMask & ~blocked, maxDist, ign, scalarFn, &ctx);
     return blocked;
 }
 

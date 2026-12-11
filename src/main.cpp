@@ -32,6 +32,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <algorithm>
+#include "operations/CpuFeatures.h"
 
 using namespace Operations;
 
@@ -200,8 +201,10 @@ static void writePixel(unsigned char* pixels, int nCol, int l, int c, const glm:
     px8[2] = (unsigned char)(glm::clamp(color.b, 0.0f, 1.0f) * 255.0f);
 }
 
-// true: raios primarios em pacotes de 4 (SSE). false: um raio por vez ("--nopackets", para comparar).
+// true: raios em pacotes (SSE ou AVX). false: um raio por vez ("--nopackets", para comparar).
 bool g_usePackets = true;
+// true: pacotes de 8 raios (AVX), se a CPU suportar. "--sse" forca os pacotes de 4.
+bool g_useAVX = false;
 
 void renderTiles(
     const Tile& tile,
@@ -236,10 +239,48 @@ void renderTiles(
         return;
     }
 
-    // Blocos de 2x2 pixels: raios vizinhos percorrem quase os mesmos nos da BVH,
-    // entao testar os 4 juntos com SSE divide o custo da travessia entre eles.
     const int yEnd = tile.y + tile.h;
     const int xEnd = tile.x + tile.w;
+
+    if (g_useAVX) {
+        // Blocos de 4x2 pixels, 8 raios por vez (kernel AVX)
+        for (int l = tile.y; l < yEnd; l += 2) {
+            for (int c = tile.x; c < xEnd; c += 4) {
+                int laneL[8], laneC[8];
+                for (int k = 0; k < 8; ++k) { laneL[k] = l + k / 4; laneC[k] = c + k % 4; }
+
+                int mask = 0;
+                const Ray r0 = makeRay(l, c);
+                Ray rays[8];
+                for (int k = 0; k < 8; ++k) {
+                    rays[k] = r0; // fora do tile: copia do raio 0, desligado pela mascara
+                    if (laneL[k] < yEnd && laneC[k] < xEnd) {
+                        if (k > 0) rays[k] = makeRay(laneL[k], laneC[k]);
+                        mask |= 1 << k;
+                    }
+                }
+
+                SceneHit hits[8];
+                scene.intersectClosest8(rays, mask, hits);
+
+                ShadeInput in[8];
+                glm::vec3 colors[8];
+                for (int k = 0; k < 8; ++k) {
+                    colors[k] = I_A;
+                    if (mask & (1 << k)) prepareShade(rays[k], hits[k], in[k]);
+                }
+                shade8(in, lights, I_A, scene, colors);
+
+                for (int k = 0; k < 8; ++k) {
+                    if (mask & (1 << k)) writePixel(pixels, nCol, laneL[k], laneC[k], colors[k]);
+                }
+            }
+        }
+        return;
+    }
+
+    // Blocos de 2x2 pixels: raios vizinhos percorrem quase os mesmos nos da BVH,
+    // entao testar os 4 juntos com SSE divide o custo da travessia entre eles.
     for (int l = tile.y; l < yEnd; l += 2) {
         for (int c = tile.x; c < xEnd; c += 2) {
             const int laneL[4] = { l, l, l + 1, l + 1 };
@@ -301,6 +342,11 @@ int main(int argc, char** argv)
     // "--nopackets": raios primarios um por vez (sem SSE), para comparar
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--nopackets") == 0) g_usePackets = false;
+    // AVX so se a CPU e o SO suportarem; "--sse" forca os pacotes de 4 (para comparar)
+    g_useAVX = cpuSupportsAVX();
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--sse") == 0) g_useAVX = false;
+    std::cout << "Pacotes de raios: " << (!g_usePackets ? "desligados" : g_useAVX ? "AVX (8)" : "SSE (4)") << std::endl;
     // "--maxtex <n>": lado maximo das texturas em pixels (0 = tamanho original do arquivo)
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--maxtex") == 0) Mesh::maxTextureSize = std::atoi(argv[i + 1]);

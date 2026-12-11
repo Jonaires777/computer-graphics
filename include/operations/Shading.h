@@ -46,6 +46,15 @@ void shade4(
     glm::vec3 out[4]
 );
 
+// Mesmo que shade4, para 8 pixels (raios de sombra no kernel AVX). SO chame se cpuSupportsAVX().
+void shade8(
+    const ShadeInput in[8],
+    const std::vector<Light*>& lights,
+    const glm::vec3& I_A,
+    const SceneBVH& scene,
+    glm::vec3 out[8]
+);
+
 glm::vec3 shade(
     const glm::vec3& Pi,
     const glm::vec3& n,

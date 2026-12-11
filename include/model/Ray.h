@@ -8,6 +8,9 @@ struct Ray
 	glm::vec4 direction;
 	glm::vec3 invDir; // 1/direction, pre-calculado uma vez por raio (usado no teste de AABB)
 
+	// Raio "vazio" (so para preencher arrays de pacotes; sempre sobrescrito antes de usar)
+	Ray() : direction(0.0f), invDir(0.0f) {}
+
 	Ray(const Point& origin, const glm::vec4 direction) {
 		this->origin = origin;
 		this->direction = glm::normalize(direction);

@@ -31,6 +31,12 @@ file(GLOB_RECURSE ALL_SOURCES
 # O comando add_executable agora usa a lista automatica de arquivos encontrados
 add_executable(${CMAKE_PROJECT_NAME} ${ALL_SOURCES})
 
+# Kernel de 8 raios: SO este arquivo usa instrucoes AVX. O programa escolhe em tempo de execucao
+# (cpuSupportsAVX) se chama este kernel ou o caminho SSE, entao continua rodando em CPUs sem AVX.
+# /arch:AVX (e nao AVX2) para o compilador nunca gerar FMA, que mudaria o arredondamento.
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/include/model/PacketAVX.cpp"
+    PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/arch:AVX,-mavx>")
+
 # Configurações do Target
 set_property(TARGET ${CMAKE_PROJECT_NAME} PROPERTY CXX_STANDARD 17)
 
